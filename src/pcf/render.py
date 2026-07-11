@@ -1,0 +1,1096 @@
+"""Rules-based single-line isometric PDF rendering with weld capture.
+
+Projection: true isometric. After the plan is oriented (north axis + view
+quadrant), East contributes (+cos30, +sin30), North (+cos30, -sin30), and
+Up (0, -1) in page space (y grows downward, matching PDF coordinates), so
+elevation always draws straight up and both plan axes draw at 30 degrees.
+
+Symbols are dispatched per component class using the conventions proven in
+the wmdb renderers: pipes are single lines, elbows turn at their
+centre-point corner, valves are bow-ties with subtype decorations, flanges
+are perpendicular bars, reducers are trapezoids (eccentric ones keep their
+FLAT-DIRECTION side flat), olets branch off the header centreline.
+
+Welds are drawn as small filled dots only -- their numbered balloons live
+in the weld-tracking system as a separate overlay layer, not on the sheet.
+Every weld's page x/y (mm, top-left origin) is still captured during the
+same layout pass that draws the dot, so the weld-map upload keeps working;
+positions are never re-measured from the PDF.
+
+Component callouts: non-pipe items get a square item-number box with a
+leader; pipe pieces are labelled in place with their cut-list name (e.g.
+"2A") and no leader. If the BOM or cut-list table overflows the sheet a
+loud "SPLIT SHEET" warning is drawn and reported.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from datetime import date as _date
+from pathlib import Path
+
+from .cutlist import CutPiece, build_cutlist
+from .dims import Dimension, infer_dimensions, load_sidecar, merge_with_sidecar
+from .model import Component, PcfDocument
+from .skeys import classify, is_slip_on_flange, valve_subtype
+from .units import bore_to_nps, coord_to_inch_factor, format_feet_inches, format_nps
+from .welds import Weld, derive_welds
+
+Vec2 = tuple[float, float]
+Vec3 = tuple[float, float, float]
+
+_COS30 = math.cos(math.radians(30))
+_SIN30 = math.sin(math.radians(30))
+
+_PAPERS = {
+    "tabloid": (431.8, 279.4),   # 11x17 - the industry standard iso sheet
+    "a3": (420.0, 297.0),
+    "letter": (279.4, 215.9),
+    "a4": (297.0, 210.0),
+}
+
+_QUADRANT_INDEX = {"NE": 0, "NW": 1, "SW": 2, "SE": 3}
+
+
+@dataclass
+class RenderOptions:
+    # 11x17 (tabloid/ledger) is the construction-industry standard iso sheet.
+    paper: str = "tabloid"
+    north_axis: str = "Y"            # Y | X | Y-decreasing | X-decreasing
+    quadrant: str = "NE"             # NE | NW | SW | SE
+    logo_path: str | None = None
+    company_lines: list[str] = field(default_factory=list)
+    project: str = ""
+    job: str = ""
+    drawing_no: str = ""
+    revision: str = "0"
+    date: str = ""
+    requirements: list[str] = field(default_factory=list)
+    show_dimensions: bool = True
+    show_bom: bool = True
+    show_cut_table: bool = True
+    detect_ffw: bool = False
+    dims_sidecar: str | None = None  # read overrides from here when set
+    # Callout crowding: 1.0 = default spacing, 1.35 = one "spread out" step,
+    # 0.74 = one "pack closer" step. Clamped to [0.4, 3.0] at render time.
+    # Controls the leadered material (item-number) callouts; weld dots and
+    # in-place pipe labels are fixed to geometry and never move.
+    balloon_spread: float = 1.0
+
+
+@dataclass
+class WeldPosition:
+    number: int
+    label: str
+    joint: str | None
+    nps: str
+    x_mm: float          # weld dot, page mm (top-left origin) -- the anchor
+    y_mm: float          # the weld-tracking overlay places its own balloon
+    world_x: float
+    world_y: float
+    world_z: float
+    pipeline: str
+    description: str | None
+    neighbors: str
+
+
+@dataclass
+class BomLine:
+    item: str
+    description: str
+    nps: str
+    cls: str             # component class (PIPE, VALVE, FLANGE, ...)
+    qty: int
+    length_in: float     # total length for PIPE rows (inches); 0 otherwise
+    weight: float
+
+
+@dataclass
+class Callout:
+    item: str            # item-code (material) or cut label (pipe)
+    kind: str            # "material" | "pipe"
+    x_mm: float          # label centre, page mm
+    y_mm: float
+    anchor_x_mm: float   # component the callout points at
+    anchor_y_mm: float
+    leadered: bool
+
+
+@dataclass
+class RenderResult:
+    pdf_path: Path
+    page_width_mm: float
+    page_height_mm: float
+    welds: list[WeldPosition]
+    dimensions: list[Dimension]
+    cut_pieces: list[CutPiece]
+    bom: list[BomLine] = field(default_factory=list)
+    callouts: list[Callout] = field(default_factory=list)
+    bom_truncated: bool = False
+    cut_truncated: bool = False
+    warnings: list[str] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Projection
+
+
+def _orient_plan(x: float, y: float, north_axis: str) -> tuple[float, float]:
+    """Map PCF plan coordinates to (east, north)."""
+    axis = north_axis.upper()
+    if axis == "Y":
+        return x, y
+    if axis == "X":
+        return -y, x
+    if axis == "Y-DECREASING":
+        return -x, -y
+    if axis == "X-DECREASING":
+        return y, -x
+    return x, y
+
+
+def _rotate_quadrant(e: float, n: float, quadrant: str) -> tuple[float, float]:
+    k = _QUADRANT_INDEX.get(quadrant.upper(), 0)
+    for _ in range(k):
+        e, n = n, -e
+    return e, n
+
+
+class Projector:
+    def __init__(self, options: RenderOptions):
+        self.north_axis = options.north_axis
+        self.quadrant = options.quadrant
+        # Page transform, set by fit():
+        self.scale = 1.0
+        self.offset = (0.0, 0.0)
+
+    def raw(self, p: Vec3) -> Vec2:
+        e, n = _orient_plan(p[0], p[1], self.north_axis)
+        e, n = _rotate_quadrant(e, n, self.quadrant)
+        sx = (e + n) * _COS30
+        sy = (e - n) * _SIN30 - p[2]
+        return (sx, sy)
+
+    def fit(self, points: list[Vec3], region: tuple[float, float, float, float]) -> None:
+        """Scale/centre the projection into a page-mm region (x, y, w, h)."""
+        projected = [self.raw(p) for p in points]
+        xs = [p[0] for p in projected]
+        ys = [p[1] for p in projected]
+        span_x = max(xs) - min(xs) if xs else 1.0
+        span_y = max(ys) - min(ys) if ys else 1.0
+        span_x = max(span_x, 1e-6)
+        span_y = max(span_y, 1e-6)
+        rx, ry, rw, rh = region
+        margin = 0.82  # leave room for balloons and dimensions
+        self.scale = min(rw * margin / span_x, rh * margin / span_y)
+        cx = (max(xs) + min(xs)) / 2 if xs else 0.0
+        cy = (max(ys) + min(ys)) / 2 if ys else 0.0
+        self.offset = (rx + rw / 2 - cx * self.scale, ry + rh / 2 - cy * self.scale)
+
+    def page(self, p: Vec3) -> Vec2:
+        sx, sy = self.raw(p)
+        return (sx * self.scale + self.offset[0], sy * self.scale + self.offset[1])
+
+    def north_arrow_angle(self) -> float:
+        """Screen angle (degrees, CCW from +x) of the north direction."""
+        e, n = _rotate_quadrant(0.0, 1.0, self.quadrant)
+        sx = (e + n) * _COS30
+        sy = (e - n) * _SIN30
+        return math.degrees(math.atan2(-sy, sx))
+
+
+# ---------------------------------------------------------------------------
+# 2D helpers
+
+
+def _v2_sub(a: Vec2, b: Vec2) -> Vec2:
+    return (a[0] - b[0], a[1] - b[1])
+
+
+def _v2_add(a: Vec2, b: Vec2) -> Vec2:
+    return (a[0] + b[0], a[1] + b[1])
+
+
+def _v2_scale(a: Vec2, s: float) -> Vec2:
+    return (a[0] * s, a[1] * s)
+
+
+def _v2_len(a: Vec2) -> float:
+    return math.hypot(a[0], a[1])
+
+
+def _v2_norm(a: Vec2) -> Vec2:
+    mag = _v2_len(a)
+    if mag < 1e-9:
+        return (0.0, 0.0)
+    return (a[0] / mag, a[1] / mag)
+
+
+def _v2_perp(a: Vec2) -> Vec2:
+    return (-a[1], a[0])
+
+
+def _v2_mid(a: Vec2, b: Vec2) -> Vec2:
+    return ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
+
+
+# ---------------------------------------------------------------------------
+# Renderer
+
+
+class _Canvas:
+    """Thin drawing wrapper over fpdf2 with collision tracking for labels."""
+
+    def __init__(self, pdf, bounds: tuple[float, float, float, float] | None = None,
+                 spread: float = 1.0):
+        self.pdf = pdf
+        self.label_boxes: list[tuple[float, float, float, float]] = []
+        self.bounds = bounds  # labels are kept inside this (x, y, w, h)
+        # Balloon crowding control: >1 pushes labels further apart with
+        # longer leaders, <1 packs them tighter and tolerates near-touching.
+        self.spread = spread
+        self.pad = 0.6 * spread
+
+    def line(self, a: Vec2, b: Vec2, width: float = 0.4) -> None:
+        self.pdf.set_line_width(width)
+        self.pdf.line(a[0], a[1], b[0], b[1])
+
+    def dashed(self, a: Vec2, b: Vec2, width: float = 0.2, dash: float = 1.2) -> None:
+        self.pdf.set_line_width(width)
+        with self.pdf.local_context():
+            self.pdf.set_dash_pattern(dash=dash, gap=dash * 0.8)
+            self.pdf.line(a[0], a[1], b[0], b[1])
+
+    def polyline(self, pts: list[Vec2], width: float = 0.4, close: bool = False) -> None:
+        self.pdf.set_line_width(width)
+        for p, q in zip(pts, pts[1:]):
+            self.pdf.line(p[0], p[1], q[0], q[1])
+        if close and len(pts) > 2:
+            self.pdf.line(pts[-1][0], pts[-1][1], pts[0][0], pts[0][1])
+
+    def circle(self, centre: Vec2, r: float, width: float = 0.3, fill: bool = False) -> None:
+        self.pdf.set_line_width(width)
+        style = "DF" if fill else "D"
+        self.pdf.ellipse(centre[0] - r, centre[1] - r, r * 2, r * 2, style=style)
+
+    def dot(self, centre: Vec2, r: float = 0.8) -> None:
+        self.pdf.ellipse(centre[0] - r, centre[1] - r, r * 2, r * 2, style="F")
+
+    def text(self, pos: Vec2, message: str, size: float = 7.0, angle: float = 0.0,
+             centred: bool = True) -> None:
+        self.pdf.set_font("Helvetica", size=size)
+        width = self.pdf.get_string_width(message)
+        x, y = pos
+        if angle:
+            with self.pdf.rotation(angle, x, y):
+                self.pdf.text(x - (width / 2 if centred else 0), y, message)
+        else:
+            self.pdf.text(x - (width / 2 if centred else 0), y, message)
+
+    def place_label(self, anchor: Vec2, w: float, h: float, away_from: Vec2,
+                    min_leader: float = 5.0) -> Vec2:
+        """Find a label centre near anchor that avoids earlier labels."""
+        direction = _v2_norm(_v2_sub(anchor, away_from))
+        if direction == (0.0, 0.0):
+            direction = (0.7071, -0.7071)
+        leader = min_leader * self.spread
+        step = 2.5 * self.spread
+        distance = leader
+        for attempt in range(24):
+            candidate = _v2_add(anchor, _v2_scale(direction, distance))
+            candidate = self._clamp(candidate, w, h)
+            box = (candidate[0] - w / 2, candidate[1] - h / 2, w, h)
+            if not any(_boxes_overlap(box, other, self.pad)
+                       for other in self.label_boxes):
+                self.label_boxes.append(box)
+                return candidate
+            distance += step
+            if attempt == 11:
+                # Half the budget spent: try the opposite side.
+                direction = _v2_scale(direction, -1.0)
+                distance = leader
+        fallback = self._clamp(anchor, w, h)
+        self.label_boxes.append((fallback[0] - w / 2, fallback[1] - h / 2, w, h))
+        return fallback
+
+    def _clamp(self, pos: Vec2, w: float, h: float) -> Vec2:
+        if self.bounds is None:
+            return pos
+        bx, by, bw, bh = self.bounds
+        x = min(max(pos[0], bx + w / 2), bx + bw - w / 2)
+        y = min(max(pos[1], by + h / 2), by + bh - h / 2)
+        return (x, y)
+
+
+def _boxes_overlap(a: tuple[float, float, float, float],
+                   b: tuple[float, float, float, float],
+                   pad: float = 0.6) -> bool:
+    return not (
+        a[0] + a[2] + pad < b[0] or b[0] + b[2] + pad < a[0]
+        or a[1] + a[3] + pad < b[1] or b[1] + b[3] + pad < a[1]
+    )
+
+
+def render_pdf(
+    doc: PcfDocument,
+    output_path: str | Path,
+    options: RenderOptions | None = None,
+) -> RenderResult:
+    try:
+        from fpdf import FPDF
+    except ImportError as exc:  # pragma: no cover
+        raise ImportError(
+            "fpdf2 is required for PDF rendering: pip install fpdf2"
+        ) from exc
+
+    options = options or RenderOptions()
+    output_path = Path(output_path)
+    warnings: list[str] = []
+
+    page_w, page_h = _PAPERS.get(options.paper.lower(), _PAPERS["tabloid"])
+    pdf = FPDF(orientation="landscape" if page_w >= page_h else "portrait",
+               unit="mm", format=(page_h, page_w) if page_w >= page_h else (page_w, page_h))
+    pdf.set_auto_page_break(False)
+    pdf.add_page()
+    pdf.set_text_color(0, 0, 0)
+    pdf.set_draw_color(0, 0, 0)
+
+    # ---- layout regions -------------------------------------------------
+    border = 6.0
+    bom_w = page_w * 0.24 if options.show_bom else 0.0
+    title_h = page_h * 0.16
+    draw_region = (
+        border + 2, border + 2,
+        page_w - 2 * border - bom_w - 4,
+        page_h - 2 * border - title_h - 4,
+    )
+    spread = max(0.4, min(3.0, options.balloon_spread))
+    canvas = _Canvas(pdf, bounds=draw_region, spread=spread)
+
+    comps: list[tuple[Component, str]] = []
+    for pipeline in doc.pipelines:
+        for comp in pipeline.real_components():
+            comps.append((comp, pipeline.reference))
+    if not comps:
+        raise ValueError("document contains no drawable components")
+
+    all_points = [p.xyz for comp, _ in comps for p in comp.all_points()]
+
+    projector = Projector(options)
+    projector.fit(all_points, draw_region)
+
+    draw_centre = (draw_region[0] + draw_region[2] / 2,
+                   draw_region[1] + draw_region[3] / 2)
+
+    # ---- symbol pass -----------------------------------------------------
+    anchors: dict[int, Vec2] = {}
+    for idx, (comp, _ref) in enumerate(comps):
+        try:
+            anchor = _draw_component(canvas, projector, comp, doc)
+        except Exception as exc:  # defensive: a bad record must not kill the sheet
+            warnings.append(f"component {idx} ({comp.type}): not drawn ({exc})")
+            anchor = None
+        if anchor is not None:
+            anchors[idx] = anchor
+
+    # ---- welds (dots only) ------------------------------------------------
+    # The numbered balloons are drawn as an overlay layer by the weld-tracking
+    # system, not on the sheet -- but every weld's page position is still
+    # captured here so the weld-map upload has something to anchor to.
+    welds = derive_welds(doc, detect_ffw=options.detect_ffw)
+    weld_positions: list[WeldPosition] = []
+    for weld in welds:
+        dot = projector.page(weld.xyz)
+        canvas.dot(dot, r=0.9)
+        nps = format_nps(bore_to_nps(weld.bore, doc.units_bore)) if weld.bore else "?"
+        weld_positions.append(WeldPosition(
+            number=weld.number, label=weld.label, joint=weld.joint, nps=nps,
+            x_mm=round(dot[0], 2), y_mm=round(dot[1], 2),
+            world_x=weld.x, world_y=weld.y, world_z=weld.z,
+            pipeline=weld.pipeline, description=weld.description,
+            neighbors=" | ".join(weld.neighbors),
+        ))
+
+    # ---- dimensions --------------------------------------------------------
+    dimensions: list[Dimension] = []
+    if options.show_dimensions:
+        dimensions = infer_dimensions(doc)
+        if options.dims_sidecar:
+            dimensions = merge_with_sidecar(dimensions, load_sidecar(options.dims_sidecar))
+        for dim in dimensions:
+            if dim.suppressed:
+                continue
+            _draw_dimension(canvas, projector, dim, doc.units_coords, draw_centre)
+
+    # ---- callouts -----------------------------------------------------------
+    bom_rows = _build_bom(doc, comps)
+    cut_pieces = build_cutlist(doc)
+    pipe_labels = {c.comp_index: c.label
+                   for c in cut_pieces if c.comp_index is not None}
+    callouts: list[Callout] = []
+    if options.show_bom:
+        callouts = _draw_callouts(canvas, projector, comps, anchors,
+                                  bom_rows, pipe_labels, draw_centre)
+
+    # ---- furniture ----------------------------------------------------------
+    _draw_border(canvas, page_w, page_h, border)
+    _draw_north_arrow(canvas, projector, (draw_region[0] + 8, draw_region[1] + 10))
+    bom_truncated = cut_truncated = False
+    if options.show_bom:
+        bom_truncated, cut_truncated = _draw_bom_panel(
+            canvas, bom_rows, cut_pieces, welds, doc,
+            x=page_w - border - bom_w, y=border + 2,
+            w=bom_w - 2, h=page_h - 2 * border - title_h - 4,
+            show_cut_table=options.show_cut_table)
+    if bom_truncated or cut_truncated:
+        which = " & ".join(name for name, hit in
+                           (("BOM", bom_truncated), ("CUT LIST", cut_truncated)) if hit)
+        warnings.append(f"{which} truncated on the sheet -- split this drawing "
+                        "into smaller spools")
+        _draw_overflow_warning(canvas, draw_region, which)
+    _draw_title_block(canvas, doc, options, x=border, y=page_h - border - title_h,
+                      w=page_w - 2 * border, h=title_h)
+
+    pdf.output(str(output_path))
+
+    bom_lines = [
+        BomLine(item=str(r["item"]), description=r["description"], nps=r["nps"],
+                cls=r["class"], qty=r["qty"], length_in=round(r["length_in"], 3),
+                weight=round(r["weight"], 3))
+        for r in sorted(bom_rows.values(), key=lambda r: _item_sort_key(r["item"]))
+    ]
+
+    return RenderResult(
+        pdf_path=output_path,
+        page_width_mm=page_w,
+        page_height_mm=page_h,
+        welds=weld_positions,
+        dimensions=dimensions,
+        cut_pieces=cut_pieces,
+        bom=bom_lines,
+        callouts=callouts,
+        bom_truncated=bom_truncated,
+        cut_truncated=cut_truncated,
+        warnings=warnings,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Component symbols
+
+
+def _draw_component(canvas: _Canvas, proj: Projector, comp: Component,
+                    doc: PcfDocument) -> Vec2 | None:
+    cls = classify(comp.type)
+    eps = [proj.page(p.xyz) for p in comp.end_points]
+    cps = [proj.page(p.xyz) for p in comp.centre_points]
+    b1s = [proj.page(p.xyz) for p in comp.branch1_points]
+    b2s = [proj.page(p.xyz) for p in comp.branch2_points]
+    cos = [proj.page(p.xyz) for p in comp.co_ords]
+    pps = [proj.page(p.xyz) for p in comp.port_points]
+
+    if cls == "PIPE":
+        if len(eps) >= 2:
+            canvas.line(eps[0], eps[1], width=0.55)
+            return _v2_mid(eps[0], eps[1])
+
+    elif cls == "ELBOW":
+        if len(eps) >= 2:
+            corners = cps if cps else [_v2_mid(eps[0], eps[1])]
+            chain = [eps[0], *corners, eps[1]]
+            canvas.polyline(chain, width=0.55)
+            branch = b1s[0] if b1s else None
+            if branch is not None and corners:
+                canvas.line(corners[0], branch, width=0.55)
+            return corners[0]
+
+    elif cls == "TEE":
+        anchor = None
+        if len(eps) >= 2:
+            canvas.line(eps[0], eps[1], width=0.55)
+            anchor = _v2_mid(eps[0], eps[1])
+        centre = cps[0] if cps else anchor
+        if centre is not None:
+            for branch in (*b1s, *b2s):
+                canvas.line(centre, branch, width=0.55)
+            anchor = centre
+        return anchor
+
+    elif cls == "OLET":
+        centre = cps[0] if cps else (eps[0] if eps else None)
+        branch = b1s[0] if b1s else (eps[1] if len(eps) > 1 else None)
+        if centre is not None and branch is not None:
+            canvas.line(centre, branch, width=0.55)
+            canvas.circle(centre, 0.8, width=0.3)
+            return _v2_mid(centre, branch)
+        if centre is not None:
+            canvas.circle(centre, 0.8, width=0.3)
+            return centre
+
+    elif cls == "VALVE":
+        if len(eps) >= 2:
+            mid = cps[0] if cps else _v2_mid(eps[0], eps[1])
+            _draw_valve(canvas, eps, mid, comp)
+            return mid
+
+    elif cls == "FLANGE":
+        if len(eps) >= 2:
+            _draw_flange(canvas, eps[0], eps[1], comp)
+            return _v2_mid(eps[0], eps[1])
+        if len(eps) == 1:
+            _draw_bar(canvas, eps[0], (1.0, 0.0), 1.8)
+            return eps[0]
+
+    elif cls == "REDUCER":
+        if len(eps) >= 2:
+            _draw_reducer(canvas, proj, comp, eps)
+            if b1s:
+                canvas.line(_v2_mid(eps[0], eps[1]), b1s[0], width=0.55)
+            return _v2_mid(eps[0], eps[1])
+
+    elif cls == "GASKET":
+        if len(eps) >= 2:
+            _draw_bar(canvas, _v2_mid(eps[0], eps[1]),
+                      _v2_norm(_v2_sub(eps[1], eps[0])), 1.2, width=0.25)
+            return None  # gaskets are not ballooned on the face
+
+    elif cls == "CAP":
+        if eps:
+            end = eps[0]
+            axis = _v2_norm(_v2_sub(eps[0], eps[1])) if len(eps) > 1 else (1.0, 0.0)
+            _draw_cap(canvas, end, axis)
+            return end
+
+    elif cls == "COUPLING":
+        if len(eps) >= 2:
+            span = _v2_len(_v2_sub(eps[1], eps[0]))
+            desc = (comp.description or "").lower()
+            if "weld" in desc and span < 3.0:
+                return None  # weld couplings surface through weld derivation
+            axis = _v2_norm(_v2_sub(eps[1], eps[0]))
+            mid = _v2_mid(eps[0], eps[1])
+            canvas.line(eps[0], eps[1], width=0.9)
+            _draw_bar(canvas, mid, axis, 1.4)
+            return mid
+
+    elif cls == "SUPPORT":
+        at = cos[0] if cos else (eps[0] if eps else None)
+        if at is not None:
+            size = 1.6
+            canvas.polyline([
+                (at[0] - size, at[1] - size), (at[0] + size, at[1] - size),
+                (at[0] + size, at[1] + size), (at[0] - size, at[1] + size),
+            ], width=0.3, close=True)
+            return at
+
+    elif cls in ("INSTRUMENT", "FILTER", "MULTIPORT"):
+        if len(eps) >= 2:
+            _draw_box_on_axis(canvas, eps[0], eps[1])
+            return _v2_mid(eps[0], eps[1])
+        if pps and cps:
+            for pp in pps:
+                canvas.line(cps[0], pp, width=0.4)
+            canvas.circle(cps[0], 1.0, width=0.3)
+            return cps[0]
+        if eps and cos:
+            canvas.dashed(eps[0], cos[0])
+            canvas.circle(cos[0], 1.6, width=0.3)
+            return cos[0]
+
+    elif cls == "BOLT":
+        return None
+
+    elif cls == "GAP":
+        if len(eps) >= 2:
+            canvas.dashed(eps[0], eps[1], width=0.3)
+            return _v2_mid(eps[0], eps[1])
+
+    elif cls == "CONNECTION":
+        if cos:
+            # Continuation flag: small open triangle + reference text.
+            at = cos[0]
+            canvas.circle(at, 1.1, width=0.25)
+            ref = comp.get("PIPELINE-REFERENCE") or comp.get("CONNECTION-REFERENCE") or ""
+            tail = comp.type.replace("END-CONNECTION-", "").replace("END-POSITION-", "")
+            label = f"CONT. {ref}".strip() if ref else tail
+            canvas.text((at[0], at[1] - 2.0), label, size=5.0)
+        return None
+
+    elif cls == "MESSAGE":
+        if cos:
+            message = comp.get("TEXT") or comp.get("MESSAGE") or ""
+            if message:
+                canvas.text(cos[0], message, size=5.5)
+        return None
+
+    else:
+        if len(eps) >= 2:
+            canvas.line(eps[0], eps[1], width=0.45)
+            return _v2_mid(eps[0], eps[1])
+        if eps and cps:
+            canvas.line(eps[0], cps[0], width=0.45)
+            return cps[0]
+        if cos:
+            canvas.dot(cos[0], r=0.7)
+            return cos[0]
+
+    return None
+
+
+def _draw_bar(canvas: _Canvas, centre: Vec2, axis: Vec2, half_len: float,
+              width: float = 0.45) -> None:
+    perp = _v2_perp(axis)
+    a = _v2_add(centre, _v2_scale(perp, half_len))
+    b = _v2_add(centre, _v2_scale(perp, -half_len))
+    canvas.line(a, b, width=width)
+
+
+def _draw_flange(canvas: _Canvas, e0: Vec2, e1: Vec2, comp: Component) -> None:
+    axis = _v2_norm(_v2_sub(e1, e0))
+    canvas.line(e0, e1, width=0.55)
+    half = 1.8
+    if is_slip_on_flange(comp.description):
+        half = 2.4
+    # One bar per face; blind flanges get a solid double bar.
+    _draw_bar(canvas, e0, axis, half)
+    _draw_bar(canvas, e1, axis, half)
+    if "BLIND" in comp.type.upper():
+        _draw_bar(canvas, _v2_mid(e0, e1), axis, half, width=0.9)
+
+
+def _draw_valve(canvas: _Canvas, eps: list[Vec2], mid: Vec2, comp: Component) -> None:
+    half_w = 1.9
+    for end in eps[:4]:
+        axis = _v2_norm(_v2_sub(mid, end))
+        perp = _v2_perp(axis)
+        a = _v2_add(end, _v2_scale(perp, half_w))
+        b = _v2_add(end, _v2_scale(perp, -half_w))
+        canvas.polyline([a, mid, b, a], width=0.4)
+    subtype = valve_subtype(comp.description, comp.skey)
+    if subtype == "BALL":
+        with canvas.pdf.local_context():
+            canvas.pdf.set_fill_color(255, 255, 255)
+            canvas.circle(mid, 1.1, width=0.35, fill=True)
+    elif subtype == "GLOBE":
+        canvas.dot(mid, r=1.0)
+    elif subtype == "CHECK":
+        axis = _v2_norm(_v2_sub(eps[1], eps[0])) if len(eps) > 1 else (1.0, 0.0)
+        perp = _v2_perp(axis)
+        tip = _v2_add(mid, _v2_scale(perp, -2.2))
+        canvas.line(mid, tip, width=0.35)
+        canvas.dot(tip, r=0.5)
+    elif subtype == "BUTTERFLY":
+        axis = _v2_norm(_v2_sub(eps[1], eps[0])) if len(eps) > 1 else (1.0, 0.0)
+        perp = _v2_perp(axis)
+        canvas.line(_v2_add(mid, _v2_scale(perp, 1.8)),
+                    _v2_add(mid, _v2_scale(perp, -1.8)), width=0.7)
+    elif subtype == "PLUG":
+        canvas.polyline([
+            (mid[0] - 1.1, mid[1] - 1.1), (mid[0] + 1.1, mid[1] - 1.1),
+            (mid[0] + 1.1, mid[1] + 1.1), (mid[0] - 1.1, mid[1] + 1.1),
+        ], width=0.35, close=True)
+    elif subtype == "RELIEF":
+        canvas.text((mid[0], mid[1] - 2.4), "PSV", size=5.0)
+
+
+def _draw_reducer(canvas: _Canvas, proj: Projector, comp: Component,
+                  eps: list[Vec2]) -> None:
+    pts = comp.end_points
+    bore0 = pts[0].bore or 0.0
+    bore1 = pts[1].bore or 0.0
+    large_first = bore0 >= bore1
+    axis = _v2_norm(_v2_sub(eps[1], eps[0]))
+    perp = _v2_perp(axis)
+    big, small = (eps[0], eps[1]) if large_first else (eps[1], eps[0])
+    half_big, half_small = 1.9, 0.9
+
+    if "ECCENTRIC" in comp.type.upper():
+        flat_dir = (comp.get("FLAT-DIRECTION") or "").upper()
+        flat_vec: Vec3 = {
+            "UP": (0, 0, 1), "DOWN": (0, 0, -1),
+            "NORTH": (0, 1, 0), "SOUTH": (0, -1, 0),
+            "EAST": (1, 0, 0), "WEST": (-1, 0, 0),
+        }.get(flat_dir, (0, 0, -1))
+        flat_screen = _v2_sub(proj.raw(flat_vec), proj.raw((0, 0, 0)))
+        side = 1.0 if (flat_screen[0] * perp[0] + flat_screen[1] * perp[1]) >= 0 else -1.0
+        flat_big = _v2_add(big, _v2_scale(perp, side * half_big))
+        flat_small = _v2_add(small, _v2_scale(perp, side * half_big))
+        slope_big = _v2_add(big, _v2_scale(perp, -side * half_big))
+        slope_small = _v2_add(small, _v2_scale(perp, -side * half_small * 0.4))
+        canvas.polyline([flat_big, flat_small, slope_small, slope_big, flat_big], width=0.4)
+    else:
+        canvas.polyline([
+            _v2_add(big, _v2_scale(perp, half_big)),
+            _v2_add(small, _v2_scale(perp, half_small)),
+            _v2_add(small, _v2_scale(perp, -half_small)),
+            _v2_add(big, _v2_scale(perp, -half_big)),
+        ], width=0.4, close=True)
+
+
+def _draw_cap(canvas: _Canvas, end: Vec2, axis_into_pipe: Vec2) -> None:
+    perp = _v2_perp(axis_into_pipe)
+    r = 1.5
+    pts = []
+    for step in range(9):
+        theta = math.pi * step / 8
+        along = -math.sin(theta) * r * 0.9
+        across = math.cos(theta) * r
+        pts.append(_v2_add(end, _v2_add(_v2_scale(perp, across),
+                                        _v2_scale(axis_into_pipe, along))))
+    canvas.polyline(pts, width=0.4)
+
+
+def _draw_box_on_axis(canvas: _Canvas, e0: Vec2, e1: Vec2) -> None:
+    axis = _v2_norm(_v2_sub(e1, e0))
+    perp = _v2_perp(axis)
+    half = max(_v2_len(_v2_sub(e1, e0)) * 0.35, 1.2)
+    corners = [
+        _v2_add(e0, _v2_scale(perp, half)),
+        _v2_add(e1, _v2_scale(perp, half)),
+        _v2_add(e1, _v2_scale(perp, -half)),
+        _v2_add(e0, _v2_scale(perp, -half)),
+    ]
+    canvas.polyline(corners, width=0.35, close=True)
+
+
+# ---------------------------------------------------------------------------
+# Dimensions
+
+
+def _draw_dimension(canvas: _Canvas, proj: Projector, dim: Dimension,
+                    units_coords: str, draw_centre: Vec2) -> None:
+    a = proj.page(dim.p_from)
+    b = proj.page(dim.p_to)
+    axis = _v2_norm(_v2_sub(b, a))
+    if axis == (0.0, 0.0):
+        return
+    perp = _v2_perp(axis)
+    mid = _v2_mid(a, b)
+    towards = _v2_sub(mid, draw_centre)
+    side = 1.0 if (towards[0] * perp[0] + towards[1] * perp[1]) >= 0 else -1.0
+    off = _v2_scale(perp, side * dim.offset_mm)
+
+    da = _v2_add(a, off)
+    db = _v2_add(b, off)
+    ext = _v2_scale(perp, side * 1.2)
+    canvas.line(a, _v2_add(da, ext), width=0.15)
+    canvas.line(b, _v2_add(db, ext), width=0.15)
+    canvas.line(da, db, width=0.2)
+    _draw_arrowhead(canvas, da, axis)
+    _draw_arrowhead(canvas, db, _v2_scale(axis, -1.0))
+
+    text = dim.computed_text(units_coords)
+    angle = math.degrees(math.atan2(-(db[1] - da[1]), db[0] - da[0]))
+    if angle > 90 or angle < -90:
+        angle += 180
+    label_pos = _v2_add(_v2_mid(da, db), _v2_scale(perp, side * 1.6))
+    canvas.text(label_pos, text, size=6.0, angle=angle)
+
+
+def _draw_arrowhead(canvas: _Canvas, tip: Vec2, direction: Vec2) -> None:
+    perp = _v2_perp(direction)
+    base = _v2_add(tip, _v2_scale(direction, 1.4))
+    canvas.polyline([
+        _v2_add(base, _v2_scale(perp, 0.45)), tip, _v2_add(base, _v2_scale(perp, -0.45)),
+    ], width=0.2)
+
+
+# ---------------------------------------------------------------------------
+# BOM / tables / furniture
+
+
+def _bom_key(comp: Component) -> tuple:
+    return (classify(comp.type), comp.item_code or "?",
+            (comp.description or "").strip().lower())
+
+
+def _build_bom(doc: PcfDocument, comps: list[tuple[Component, str]]) -> dict:
+    inch_factor = coord_to_inch_factor(doc.units_coords)
+    materials = doc.materials_descriptions()
+    rows: dict[tuple, dict] = {}
+    order = 0
+    for idx, (comp, _ref) in enumerate(comps):
+        cls = classify(comp.type)
+        if cls in ("CONNECTION", "MESSAGE", "GAP"):
+            continue
+        desc = (comp.description or "").lower()
+        if cls == "COUPLING" and "weld" in desc:
+            continue  # welds are counted in the weld table, not the BOM
+        key = _bom_key(comp)
+        row = rows.get(key)
+        if row is None:
+            bore = comp.bore
+            nps = format_nps(bore_to_nps(bore, doc.units_bore)) if bore else ""
+            description = comp.description or materials.get(comp.item_code or "", "") \
+                or comp.type
+            row = rows[key] = {
+                "order": order, "item": comp.item_code or "?",
+                "description": description, "nps": nps, "class": cls,
+                "qty": 0, "length_in": 0.0, "weight": 0.0,
+                "_callout_ids": set(),
+            }
+            order += 1
+        row["qty"] += 1
+        row["_callout_ids"].add(idx)
+        if comp.weight:
+            row["weight"] += comp.weight
+        if cls == "PIPE":
+            eps = comp.end_points
+            if len(eps) >= 2:
+                row["length_in"] += eps[0].distance_to(eps[1]) * inch_factor
+    return rows
+
+
+_CALLOUT_FONT = 6.0
+# Helvetica digit cap-height, mm, at _CALLOUT_FONT points (pt -> mm is 0.3528).
+_CALLOUT_CAP = _CALLOUT_FONT * 0.3528 * 0.72
+
+
+def _draw_callouts(canvas: _Canvas, proj: Projector, comps, anchors, bom_rows,
+                   pipe_labels: dict[int, str], draw_centre) -> list[Callout]:
+    """Draw component callouts.
+
+    Pipe pieces are labelled in place with their cut-list name (e.g. "2A"),
+    adjacent to the run and with no leader. Every other material item gets a
+    tight square item-number box with a leader, one per BOM row (drawn at the
+    first instance). Pipe labels are placed first so the leadered material
+    boxes route around them.
+    """
+    callouts: list[Callout] = []
+
+    # -- pass 1: in-place pipe labels (fixed to geometry, no leader) --------
+    for idx, (comp, _ref) in enumerate(comps):
+        if idx not in anchors or classify(comp.type) != "PIPE":
+            continue
+        label = pipe_labels.get(idx)
+        if not label:
+            continue
+        anchor = anchors[idx]
+        eps = [proj.page(p.xyz) for p in comp.end_points]
+        if len(eps) >= 2:
+            perp = _v2_perp(_v2_norm(_v2_sub(eps[1], eps[0])))
+        else:
+            perp = _v2_norm(_v2_sub(anchor, draw_centre)) or (0.0, -1.0)
+        towards = _v2_sub(anchor, draw_centre)
+        side = 1.0 if (towards[0] * perp[0] + towards[1] * perp[1]) >= 0 else -1.0
+        canvas.pdf.set_font("Helvetica", size=_CALLOUT_FONT)
+        tw = canvas.pdf.get_string_width(label)
+        pos = _v2_add(anchor, _v2_scale(perp, side * 2.8))
+        pos = canvas._clamp(pos, tw, _CALLOUT_CAP)
+        canvas.label_boxes.append(
+            (pos[0] - tw / 2, pos[1] - _CALLOUT_CAP / 2, tw, _CALLOUT_CAP))
+        canvas.text((pos[0], pos[1] + _CALLOUT_CAP / 2), label, size=_CALLOUT_FONT)
+        callouts.append(Callout(
+            item=label, kind="pipe", x_mm=round(pos[0], 2), y_mm=round(pos[1], 2),
+            anchor_x_mm=round(anchor[0], 2), anchor_y_mm=round(anchor[1], 2),
+            leadered=False))
+
+    # -- pass 2: square leadered material callouts, one per BOM row ---------
+    done: set[tuple] = set()
+    for idx, (comp, _ref) in enumerate(comps):
+        if idx not in anchors or classify(comp.type) == "PIPE":
+            continue
+        key = _bom_key(comp)
+        row = bom_rows.get(key)
+        if row is None or key in done:
+            continue
+        done.add(key)
+        anchor = anchors[idx]
+        label = str(row["item"])
+        canvas.pdf.set_font("Helvetica", size=_CALLOUT_FONT)
+        tw = canvas.pdf.get_string_width(label)
+        pad = 0.6  # very tight padding around the number
+        side_len = max(tw, _CALLOUT_CAP) + 2 * pad
+        pos = canvas.place_label(anchor, side_len, side_len, draw_centre, min_leader=6.0)
+        canvas.line(anchor, pos, width=0.12)
+        with canvas.pdf.local_context():
+            canvas.pdf.set_fill_color(255, 255, 255)
+            canvas.pdf.set_line_width(0.3)
+            canvas.pdf.rect(pos[0] - side_len / 2, pos[1] - side_len / 2,
+                            side_len, side_len, style="DF")
+        canvas.text((pos[0], pos[1] + _CALLOUT_CAP / 2), label, size=_CALLOUT_FONT)
+        callouts.append(Callout(
+            item=label, kind="material", x_mm=round(pos[0], 2), y_mm=round(pos[1], 2),
+            anchor_x_mm=round(anchor[0], 2), anchor_y_mm=round(anchor[1], 2),
+            leadered=True))
+
+    return callouts
+
+
+def _draw_overflow_warning(canvas: _Canvas, draw_region: tuple, which: str) -> None:
+    """Loud banner: a table was cut off, so the sheet must be split."""
+    pdf = canvas.pdf
+    rx, ry, rw, rh = draw_region
+    text = f"{which} CUT OFF - SPLIT THIS SHEET"
+    box_w, box_h = 100.0, 8.5
+    bx = rx + (rw - box_w) / 2
+    by = ry + 1.5
+    with pdf.local_context():
+        pdf.set_fill_color(214, 40, 40)
+        pdf.set_draw_color(150, 0, 0)
+        pdf.set_line_width(0.7)
+        pdf.rect(bx, by, box_w, box_h, style="DF")
+        pdf.set_text_color(255, 255, 255)
+        pdf.set_font("Helvetica", style="B", size=10.0)
+        tw = pdf.get_string_width(text)
+        pdf.text(bx + (box_w - tw) / 2, by + box_h / 2 + 1.6, text)
+
+
+def _draw_border(canvas: _Canvas, page_w: float, page_h: float, border: float) -> None:
+    pdf = canvas.pdf
+    pdf.set_line_width(0.7)
+    pdf.rect(border, border, page_w - 2 * border, page_h - 2 * border)
+    pdf.set_line_width(0.25)
+    pdf.rect(border - 1.6, border - 1.6, page_w - 2 * border + 3.2,
+             page_h - 2 * border + 3.2)
+
+
+def _draw_north_arrow(canvas: _Canvas, proj: Projector, at: Vec2) -> None:
+    angle = math.radians(proj.north_arrow_angle())
+    tip = (at[0] + 6.0 * math.cos(angle), at[1] - 6.0 * math.sin(angle))
+    canvas.line(at, tip, width=0.4)
+    direction = _v2_norm(_v2_sub(tip, at))
+    _draw_arrowhead(canvas, tip, _v2_scale(direction, -1.0))
+    canvas.text((tip[0] + direction[0] * 3, tip[1] + direction[1] * 3 + 1.0), "N", size=8.0)
+
+
+def _draw_bom_panel(canvas: _Canvas, bom_rows: dict, cut_pieces: list[CutPiece],
+                    welds: list[Weld], doc: PcfDocument,
+                    x: float, y: float, w: float, h: float,
+                    show_cut_table: bool) -> tuple[bool, bool]:
+    """Draw the BOM/cut-list panel; return (bom_truncated, cut_truncated)."""
+    bom_truncated = False
+    cut_truncated = False
+    pdf = canvas.pdf
+    pdf.set_line_width(0.3)
+    pdf.line(x, y, x, y + h)
+
+    cursor = y + 4
+    canvas.text((x + w / 2, cursor), "BILL OF MATERIALS", size=7.5)
+    cursor += 2.0
+
+    col_item = x + 1.5
+    col_desc = x + 9
+    col_nps = x + w - 22
+    col_qty = x + w - 9
+
+    pdf.set_font("Helvetica", size=5.5)
+    pdf.text(col_item, cursor + 2.4, "PC")
+    pdf.text(col_desc, cursor + 2.4, "DESCRIPTION")
+    pdf.text(col_nps, cursor + 2.4, "NPS")
+    pdf.text(col_qty, cursor + 2.4, "QTY")
+    cursor += 3.4
+    pdf.line(x, cursor, x + w, cursor)
+
+    rows = sorted(bom_rows.values(), key=lambda r: _item_sort_key(r["item"]))
+    max_desc_chars = max(int((col_nps - col_desc) / 1.55), 8)
+    for row in rows:
+        if cursor > y + h - (30 if show_cut_table else 8):
+            pdf.text(col_item, cursor + 2.6, "...")
+            cursor += 3.0
+            bom_truncated = True
+            break
+        qty = (format_feet_inches(row["length_in"]) if row["class"] == "PIPE"
+               else str(row["qty"]))
+        desc = row["description"][:max_desc_chars]
+        pdf.set_font("Helvetica", size=5.5)
+        pdf.text(col_item, cursor + 2.6, str(row["item"]))
+        pdf.text(col_desc, cursor + 2.6, desc)
+        pdf.text(col_nps, cursor + 2.6, row["nps"])
+        pdf.text(col_qty, cursor + 2.6, qty)
+        cursor += 3.0
+
+    if show_cut_table and cut_pieces:
+        cursor += 3.0
+        canvas.text((x + w / 2, cursor + 2), "CUT LIST", size=7.0)
+        cursor += 4.0
+        pdf.set_font("Helvetica", size=5.5)
+        pdf.text(col_item, cursor + 2.4, "CUT")
+        pdf.text(col_desc, cursor + 2.4, "NPS")
+        pdf.text(col_nps, cursor + 2.4, "LENGTH")
+        cursor += 3.2
+        pdf.line(x, cursor, x + w, cursor)
+        for piece in sorted(cut_pieces, key=lambda p: -p.cut_length):
+            if cursor > y + h - 12:
+                pdf.text(col_item, cursor + 2.6, "...")
+                cursor += 3.0
+                cut_truncated = True
+                break
+            pdf.text(col_item, cursor + 2.6, piece.label)
+            pdf.text(col_desc, cursor + 2.6, piece.nps)
+            pdf.text(col_nps, cursor + 2.6, piece.cut_length_text(doc.units_coords))
+            cursor += 3.0
+
+    # Weld summary at panel bottom.
+    counts: dict[str, int] = {}
+    for weld in welds:
+        counts[weld.label] = counts.get(weld.label, 0) + 1
+    if counts:
+        summary = "  ".join(f"{label}: {n}" for label, n in sorted(counts.items()))
+        canvas.text((x + w / 2, y + h - 2.0), f"WELDS - {summary}", size=6.0)
+
+    return bom_truncated, cut_truncated
+
+
+def _item_sort_key(item: str):
+    try:
+        return (0, int(item), item)
+    except (TypeError, ValueError):
+        return (1, 0, str(item))
+
+
+def _draw_title_block(canvas: _Canvas, doc: PcfDocument, options: RenderOptions,
+                      x: float, y: float, w: float, h: float) -> None:
+    pdf = canvas.pdf
+    pdf.set_line_width(0.4)
+    pdf.line(x, y, x + w, y)
+
+    logo_w = w * 0.18
+    fields_x = x + logo_w + 2
+
+    if options.logo_path and Path(options.logo_path).is_file():
+        try:
+            pdf.image(options.logo_path, x + 2, y + 2, w=logo_w - 4, h=h - 4,
+                      keep_aspect_ratio=True)
+        except Exception:
+            canvas.text((x + logo_w / 2, y + h / 2), "LOGO", size=8)
+    elif options.company_lines:
+        for n, line in enumerate(options.company_lines[:4]):
+            canvas.text((x + logo_w / 2, y + 5 + n * 4), line, size=6.5)
+    pdf.line(x + logo_w, y, x + logo_w, y + h)
+
+    pipeline_refs = ", ".join(p.reference for p in doc.pipelines[:3])
+    if len(doc.pipelines) > 3:
+        pipeline_refs += f" (+{len(doc.pipelines) - 3})"
+
+    printed_date = options.date or _date.today().isoformat()
+    fields = [
+        ("PROJECT", options.project), ("JOB", options.job),
+        ("LINE", pipeline_refs),
+        ("DRAWING NO.", options.drawing_no or (Path(doc.source_path).stem
+                                               if doc.source_path else "")),
+        ("DATE", printed_date), ("REV", options.revision),
+    ]
+    col_w = (w - logo_w - 4) * (0.32 if options.requirements else 0.5)
+    for n, (label, value) in enumerate(fields):
+        col = n % 2
+        row = n // 2
+        fx = fields_x + col * col_w
+        fy = y + 4 + row * (h - 6) / 3
+        pdf.set_font("Helvetica", size=5.0)
+        pdf.text(fx, fy, label)
+        pdf.set_font("Helvetica", size=6.5)
+        pdf.text(fx, fy + 3.0, str(value)[:52])
+
+    # Requirements / quality notes on the right end of the block.
+    if options.requirements:
+        req_x = fields_x + 2 * col_w + 4
+        pdf.line(req_x - 2, y, req_x - 2, y + h)
+        pdf.set_font("Helvetica", size=5.0)
+        pdf.text(req_x, y + 4, "REQUIREMENTS")
+        pdf.set_font("Helvetica", size=5.2)
+        for n, line in enumerate(options.requirements[:6]):
+            pdf.text(req_x, y + 7.5 + n * 3.0, line[:60])
+
+    canvas.text((x + w - 18, y + h - 2.0), "NOT TO SCALE", size=5.5)

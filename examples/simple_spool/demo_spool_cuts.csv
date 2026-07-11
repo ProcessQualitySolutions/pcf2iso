@@ -1,0 +1,3 @@
+cut,item_code,description,spool,pipeline,nps,cut_length,cut_length_text,raw_length,length_source,direction,end1_connection,end1_joins,end1_weld_gap,end2_connection,end2_joins,end2_weld_gap,uci
+3A,3,Pipe-A53-CS-SCH40,DEMO-SPOOL-01,DEMO-LINE-001,"4""",56.4375,"4'-8 7/16""",56.4375,geometry,NORTH,PL,Weld Neck Flange RF STD #150,0.0625,PL,Elbow 90 LR (BW),0.0625,
+3B,3,Pipe-A53-CS-SCH40,DEMO-SPOOL-01,DEMO-LINE-001,"4""",43.9375,"3'-7 15/16""",43.9375,geometry,UP,PL,Elbow 90 LR (BW),0.0625,PL,Cap STD (BW),0.0625,
