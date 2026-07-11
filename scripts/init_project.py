@@ -4,7 +4,8 @@ The workspace convention keeps originals safe and settings persistent:
 
     <project>/
         project.json    north axis, view quadrant, paper, logo, company
-                        block, standing quality requirements
+                        block, standing quality requirements, drawing notes,
+                        drawing properties
         wiki.md         running log of every change made by the tools
         source/         drop original PCFs here; tools never modify them
         working/        split parts, merges, edited copies
@@ -14,7 +15,8 @@ Examples:
     python init_project.py ./job4711 --project "UNIT 4 BOILER" --job 4711
     python init_project.py . --north-axis X-decreasing --logo logo.png \
         --company "ACME MECHANICAL" --company "EL PASO TX" \
-        --requirement "ASME B31.1" --requirement "VT ALL WELDS"
+        --requirement "ASME B31.1" --requirement "VT ALL WELDS" \
+        --note "PWHT REQUIRED" --property "LINE SPEC=CS150"
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-import _common  # noqa: F401  (bootstraps src/)
+from _common import parse_properties  # also bootstraps src/
 
 from pcf import ProjectConfig, init_project, log_to_wiki, save_config  # noqa: E402
 
@@ -45,6 +47,13 @@ def main(argv=None) -> int:
     parser.add_argument("--job", default="", help="JOB field")
     parser.add_argument("--requirement", action="append", metavar="TEXT",
                         help="standing quality note; repeatable")
+    parser.add_argument("--note", action="append", metavar="TEXT",
+                        help="standing drawing note (numbered NOTES block on "
+                             "every sheet, e.g. \"PWHT required\"); repeatable")
+    parser.add_argument("--property", action="append", metavar="KEY=VALUE",
+                        dest="properties",
+                        help="standing drawing property for the title block "
+                             "(e.g. \"LINE SPEC=CS150\"); repeatable")
     args = parser.parse_args(argv)
 
     config = ProjectConfig(
@@ -56,6 +65,8 @@ def main(argv=None) -> int:
         project=args.project,
         job=args.job,
         requirements=args.requirement or [],
+        notes=args.note or [],
+        properties=parse_properties(args.properties) or {},
     )
     root = init_project(args.root, config)
     save_config(root, config)

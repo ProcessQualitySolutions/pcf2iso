@@ -61,8 +61,16 @@ upload -- the tracking system places its own balloons from there.
 
 ## Annotation
 
-- **Dimensions**: see `dimensioning.md`. Extension lines, arrowheads, text
-  rotated along the dimension line, shop feet-inches (nearest 1/16").
+- **Dimensions**: see `dimensioning.md`. Drawn with isometric skew --
+  extension bars and dimension-line offsets follow projected world axes so
+  every callout lies on an iso plane; non-axis-aligned point pairs become
+  dashed offset rectangles/cuboids with each leg dimensioned on the
+  least-colliding side. Arrowheads, text rotated along the dimension line,
+  shop feet-inches (nearest 1/16").
+- **Drawing notes**: `RenderOptions.notes` (project.json `notes`,
+  `--note`) prints a numbered **NOTES:** block at the top-left of the
+  drawing region; its box is registered so dimensions and callouts route
+  around it.
 - **Material callouts**: every non-pipe BOM row gets one tight **square**
   item-number box (very little padding around the number) with a leader to
   the first instance. Placement uses greedy collision avoidance (push
@@ -84,7 +92,10 @@ upload -- the tracking system places its own balloons from there.
   as total feet-inches; then the CUT LIST (longest first, labels =
   item-code + letter); weld count summary at the bottom.
 - **Title block** (bottom ~16%): logo or company lines | PROJECT, JOB,
-  LINE, DRAWING NO., DATE, REV | REQUIREMENTS notes | NOT TO SCALE.
+  LINE, DRAWING NO., DATE, REV | DRAWING PROPERTIES (key/value pairs from
+  `RenderOptions.properties` / project.json `properties` / `--property
+  KEY=VALUE`, e.g. `LINE SPEC: CS150`) | REQUIREMENTS notes | NOT TO
+  SCALE.
 - **North arrow** top-left, direction computed from the projection.
 
 ## Artifacts

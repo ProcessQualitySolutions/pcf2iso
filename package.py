@@ -5,7 +5,7 @@ top-level ``pcf/`` folder, so unzipping yields a ready-to-use skill directory
 with SKILL.md at its root.
 
 Usage:
-    python package.py              # writes ./pcf.skill
+    python package.py              # writes ./pcf2isometric.skill
     python package.py -o out.skill
 """
 
@@ -16,7 +16,8 @@ import zipfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent
-SKILL_NAME = "pcf"
+# Skill identity: archive root folder, SKILL.md `name:` field, and .skill filename.
+SKILL_NAME = "pcf2isometric"
 DEFAULT_OUTPUT = REPO_ROOT / f"{SKILL_NAME}.skill"
 
 EXCLUDE_RELPATHS = {

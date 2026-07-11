@@ -37,7 +37,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from _common import collect_pcf_files, load_or_exit, render_artifacts
+from _common import collect_pcf_files, load_or_exit, parse_properties, render_artifacts
 
 from pcf import find_project_root, load_config, log_to_wiki, save_config  # noqa: E402
 
@@ -97,6 +97,15 @@ def main(argv=None) -> int:
     parser.add_argument("--revision", help="REV field (default 0)")
     parser.add_argument("--requirement", action="append", metavar="TEXT",
                         help="quality/requirements note; repeatable")
+    parser.add_argument("--note", action="append", metavar="TEXT",
+                        help="drawing note (numbered NOTES block on the sheet, "
+                             "e.g. \"PWHT required\"); repeatable; ADDS to the "
+                             "project's standing notes")
+    parser.add_argument("--property", action="append", metavar="KEY=VALUE",
+                        dest="properties",
+                        help="drawing property for the title block "
+                             "(e.g. \"LINE SPEC=CS150\"); repeatable; MERGES "
+                             "into the project's standing properties")
     parser.add_argument("--no-dims", action="store_true", help="skip dimension callouts")
     parser.add_argument("--detect-ffw", action="store_true",
                         help="also derive field-fit welds at bare touching joints")
@@ -121,6 +130,8 @@ def main(argv=None) -> int:
         "drawing_no": args.drawing_no,
         "revision": args.revision,
         "requirements": args.requirement,
+        "notes": args.note,
+        "properties": parse_properties(args.properties),
         "show_dimensions": False if args.no_dims else None,
         "detect_ffw": True if args.detect_ffw else None,
         "balloon_spread": balloon_spread,

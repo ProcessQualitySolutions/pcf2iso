@@ -79,6 +79,82 @@ def test_dimension_inference_landmarks(example_doc):
     assert sorted(d.id for d in dims) == sorted(d.id for d in again)
 
 
+def test_axis_screen_dirs_are_isometric():
+    import math
+
+    from pcf.render import Projector, _axis_screen_dirs
+
+    east, north, up = _axis_screen_dirs(Projector(RenderOptions()))
+    # Dimension leader bars follow these directions, so they must be the
+    # three isometric axes: 30-degree plan lines and straight vertical.
+    assert up == pytest.approx((0.0, -1.0))
+    assert east == pytest.approx((math.cos(math.radians(30)), math.sin(math.radians(30))))
+    assert north == pytest.approx((math.cos(math.radians(30)), -math.sin(math.radians(30))))
+
+
+def test_offset_box_decomposition():
+    from pcf.render import _offset_box_corners, _offset_box_edges
+
+    # Two differing axes: dashed rectangle (4 corners, 4 edges).
+    rect = _offset_box_corners((0.0, 0.0, 0.0), (3.0, 4.0, 0.0), [0, 1])
+    assert len(rect) == 4
+    assert len(_offset_box_edges(rect)) == 4
+    assert rect[frozenset({0, 1})] == (3.0, 4.0, 0.0)
+
+    # Three differing axes: dashed cuboid (8 corners, 12 edges).
+    cube = _offset_box_corners((1.0, 1.0, 1.0), (2.0, 3.0, 4.0), [0, 1, 2])
+    assert len(cube) == 8
+    assert len(_offset_box_edges(cube)) == 12
+    assert cube[frozenset({0, 1, 2})] == (3.0, 4.0, 5.0)
+
+
+def test_skew_dimensions_render_offset_boxes(example_doc, tmp_path):
+    sidecar = tmp_path / "skew.dims.json"
+    sidecar.write_text(json.dumps({"dimensions": [
+        # planar offset (X and Y differ) -> dashed rectangle, 2 leg dims
+        {"kind": "manual", "from": [0.0, 10.0, 100.0], "to": [4.0, 50.0, 100.0]},
+        # 3-axis offset -> dashed cuboid, 3 leg dims
+        {"kind": "manual", "from": [0.0, 10.0, 100.0], "to": [4.0, 66.0625, 130.0]},
+    ]}), encoding="utf-8")
+    out = tmp_path / "skew.pdf"
+    result = render_pdf(example_doc, out, RenderOptions(dims_sidecar=str(sidecar)))
+    assert out.is_file() and out.stat().st_size > 1000
+    assert len([d for d in result.dimensions if d.kind == "manual"]) == 2
+    assert not result.warnings
+
+
+def test_notes_and_properties_render(example_doc, tmp_path):
+    out = tmp_path / "notes.pdf"
+    result = render_pdf(example_doc, out, RenderOptions(
+        notes=["PWHT REQUIRED", "CRITICAL CHECK VALVE INSPECTION REQUIRED"],
+        properties={"LINE SPEC": "CS150", "MATERIAL": "A106-B"},
+        requirements=["ASME B31.1"],
+    ))
+    assert out.is_file() and out.stat().st_size > 1000
+    assert not result.warnings
+
+
+def test_project_config_carries_notes_and_properties(tmp_path):
+    from pcf import ProjectConfig, init_project, load_config
+
+    config = ProjectConfig(notes=["PWHT REQUIRED"],
+                           properties={"LINE SPEC": "CS150"})
+    root = init_project(tmp_path / "job", config)
+    loaded = load_config(root)
+    assert loaded.notes == ["PWHT REQUIRED"]
+    assert loaded.properties == {"LINE SPEC": "CS150"}
+    options = loaded.render_options()
+    assert options.notes == ["PWHT REQUIRED"]
+    assert options.properties == {"LINE SPEC": "CS150"}
+
+    # Per-render --note / --property ADD to the standing entries; they must
+    # never silently drop a standing quality note from the sheet.
+    merged = loaded.render_options(notes=["FIELD WELD ONLY"],
+                                   properties={"REV": "B"})
+    assert merged.notes == ["PWHT REQUIRED", "FIELD WELD ONLY"]
+    assert merged.properties == {"LINE SPEC": "CS150", "REV": "B"}
+
+
 def test_sidecar_override_round_trip(example_doc, tmp_path):
     dims = infer_dimensions(example_doc)
     sidecar = tmp_path / "demo.dims.json"

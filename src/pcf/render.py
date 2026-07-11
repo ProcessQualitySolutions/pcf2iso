@@ -21,6 +21,12 @@ Component callouts: non-pipe items get a square item-number box with a
 leader; pipe pieces are labelled in place with their cut-list name (e.g.
 "2A") and no leader. If the BOM or cut-list table overflows the sheet a
 loud "SPLIT SHEET" warning is drawn and reported.
+
+Dimensional callouts have isometric skew: leader bars and dimension lines
+run along projected world axes so every dimension lies on an isometric
+plane. Point pairs that are not axis-aligned are decomposed into a dashed
+offset rectangle (one plane) or cuboid (three axes) whose legs are
+dimensioned individually on the least-colliding side.
 """
 
 from __future__ import annotations
@@ -28,10 +34,13 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from datetime import date as _date
+from itertools import permutations
 from pathlib import Path
 
+from . import geometry
 from .cutlist import CutPiece, build_cutlist
-from .dims import Dimension, infer_dimensions, load_sidecar, merge_with_sidecar
+from .dims import (_MIN_DIM_FRACTION, Dimension, infer_dimensions,
+                   load_sidecar, merge_with_sidecar)
 from .model import Component, PcfDocument
 from .skeys import classify, is_slip_on_flange, valve_subtype
 from .units import bore_to_nps, coord_to_inch_factor, format_feet_inches, format_nps
@@ -67,6 +76,12 @@ class RenderOptions:
     revision: str = "0"
     date: str = ""
     requirements: list[str] = field(default_factory=list)
+    # Numbered NOTES block on the drawing face, e.g. ["PWHT REQUIRED",
+    # "CRITICAL CHECK VALVE INSPECTION REQUIRED"].
+    notes: list[str] = field(default_factory=list)
+    # DRAWING PROPERTIES title-block column, e.g. {"LINE SPEC": "CS150",
+    # "MATERIAL": "A106-B"}. Insertion order is print order.
+    properties: dict[str, str] = field(default_factory=dict)
     show_dimensions: bool = True
     show_bom: bool = True
     show_cut_table: bool = True
@@ -235,6 +250,11 @@ def _v2_mid(a: Vec2, b: Vec2) -> Vec2:
     return ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
 
 
+def _cap_height_mm(font_pts: float) -> float:
+    """Helvetica digit cap-height in mm (pt -> mm is 0.3528)."""
+    return font_pts * 0.3528 * 0.72
+
+
 # ---------------------------------------------------------------------------
 # Renderer
 
@@ -246,28 +266,41 @@ class _Canvas:
                  spread: float = 1.0):
         self.pdf = pdf
         self.label_boxes: list[tuple[float, float, float, float]] = []
+        # Solid geometry drawn so far; dimension placement scores candidate
+        # positions against these segments to pick the least-colliding side.
+        self.segments: list[tuple[Vec2, Vec2]] = []
         self.bounds = bounds  # labels are kept inside this (x, y, w, h)
         # Balloon crowding control: >1 pushes labels further apart with
         # longer leaders, <1 packs them tighter and tolerates near-touching.
         self.spread = spread
         self.pad = 0.6 * spread
 
-    def line(self, a: Vec2, b: Vec2, width: float = 0.4) -> None:
+    def line(self, a: Vec2, b: Vec2, width: float = 0.4, record: bool = True) -> None:
         self.pdf.set_line_width(width)
         self.pdf.line(a[0], a[1], b[0], b[1])
+        if record:
+            self.segments.append((a, b))
 
-    def dashed(self, a: Vec2, b: Vec2, width: float = 0.2, dash: float = 1.2) -> None:
+    def dashed(self, a: Vec2, b: Vec2, width: float = 0.2, dash: float = 1.2,
+               record: bool = False) -> None:
         self.pdf.set_line_width(width)
         with self.pdf.local_context():
             self.pdf.set_dash_pattern(dash=dash, gap=dash * 0.8)
             self.pdf.line(a[0], a[1], b[0], b[1])
+        if record:
+            self.segments.append((a, b))
 
-    def polyline(self, pts: list[Vec2], width: float = 0.4, close: bool = False) -> None:
+    def polyline(self, pts: list[Vec2], width: float = 0.4, close: bool = False,
+                 record: bool = True) -> None:
         self.pdf.set_line_width(width)
         for p, q in zip(pts, pts[1:]):
             self.pdf.line(p[0], p[1], q[0], q[1])
         if close and len(pts) > 2:
             self.pdf.line(pts[-1][0], pts[-1][1], pts[0][0], pts[0][1])
+        if record:
+            self.segments.extend(zip(pts, pts[1:]))
+            if close and len(pts) > 2:
+                self.segments.append((pts[-1], pts[0]))
 
     def circle(self, centre: Vec2, r: float, width: float = 0.3, fill: bool = False) -> None:
         self.pdf.set_line_width(width)
@@ -412,16 +445,27 @@ def render_pdf(
             neighbors=" | ".join(weld.neighbors),
         ))
 
+    # ---- notes (before dims/callouts so both route around the block) -------
+    if options.notes:
+        _draw_notes(canvas, options.notes, draw_region)
+
     # ---- dimensions --------------------------------------------------------
     dimensions: list[Dimension] = []
     if options.show_dimensions:
         dimensions = infer_dimensions(doc)
         if options.dims_sidecar:
             dimensions = merge_with_sidecar(dimensions, load_sidecar(options.dims_sidecar))
+        # Legs shorter than the dims module's readability threshold are
+        # treated as zero when classifying a dimension as axis-aligned /
+        # planar offset / 3D offset.
+        box = geometry.bounding_box(all_points)
+        diag = geometry.dist(box[0], box[1]) if box else 1.0
+        min_leg = max(diag * _MIN_DIM_FRACTION, 1e-9)
         for dim in dimensions:
             if dim.suppressed:
                 continue
-            _draw_dimension(canvas, projector, dim, doc.units_coords, draw_centre)
+            _draw_dimension(canvas, projector, dim, doc.units_coords,
+                            draw_centre, min_leg)
 
     # ---- callouts -----------------------------------------------------------
     bom_rows = _build_bom(doc, comps)
@@ -756,36 +800,254 @@ def _draw_box_on_axis(canvas: _Canvas, e0: Vec2, e1: Vec2) -> None:
 
 # ---------------------------------------------------------------------------
 # Dimensions
+#
+# Dimensions are drawn with *isometric skew*: the extension (leader) bars and
+# the dimension line always run along projected world-axis directions, so the
+# whole callout lies on an isometric plane instead of being screen-
+# perpendicular. Point pairs that are not axis-aligned get an *offset box*:
+# a dashed rectangle (two axes differ) or cuboid (all three differ) whose
+# axis-aligned legs are dimensioned individually, each on the side that
+# collides least with geometry, labels, and earlier dimensions.
+
+_AXIS_VECS: tuple[Vec3, ...] = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+_DIM_FONT = 6.0
+_DIM_CAP = _cap_height_mm(_DIM_FONT)
 
 
-def _draw_dimension(canvas: _Canvas, proj: Projector, dim: Dimension,
-                    units_coords: str, draw_centre: Vec2) -> None:
-    a = proj.page(dim.p_from)
-    b = proj.page(dim.p_to)
-    axis = _v2_norm(_v2_sub(b, a))
-    if axis == (0.0, 0.0):
-        return
-    perp = _v2_perp(axis)
-    mid = _v2_mid(a, b)
-    towards = _v2_sub(mid, draw_centre)
-    side = 1.0 if (towards[0] * perp[0] + towards[1] * perp[1]) >= 0 else -1.0
-    off = _v2_scale(perp, side * dim.offset_mm)
+def _axis_screen_dirs(proj: Projector) -> tuple[Vec2, Vec2, Vec2]:
+    """Screen-space unit direction of each world axis (+X, +Y, +Z).
 
-    da = _v2_add(a, off)
-    db = _v2_add(b, off)
-    ext = _v2_scale(perp, side * 1.2)
-    canvas.line(a, _v2_add(da, ext), width=0.15)
-    canvas.line(b, _v2_add(db, ext), width=0.15)
-    canvas.line(da, db, width=0.2)
-    _draw_arrowhead(canvas, da, axis)
-    _draw_arrowhead(canvas, db, _v2_scale(axis, -1.0))
+    Constant for a given projector (orientation is fixed after init), so the
+    result is cached on it -- this sits inside the per-candidate planning loop.
+    """
+    dirs = getattr(proj, "_axis_dirs_cache", None)
+    if dirs is None:
+        origin = proj.raw((0.0, 0.0, 0.0))
+        dirs = tuple(_v2_norm(_v2_sub(proj.raw(v), origin)) for v in _AXIS_VECS)
+        proj._axis_dirs_cache = dirs
+    return dirs
 
-    text = dim.computed_text(units_coords)
+
+def _segs_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool:
+    """Intersection test; shared endpoints do not count, but near-collinear
+    overlap does (a dimension line lying along a parallel pipe run is a
+    collision even though the segments never properly cross)."""
+    def shrink(p: Vec2, q: Vec2) -> tuple[Vec2, Vec2]:
+        return (_v2_add(p, _v2_scale(_v2_sub(q, p), 0.03)),
+                _v2_add(q, _v2_scale(_v2_sub(p, q), 0.03)))
+
+    def orient(p: Vec2, q: Vec2, r: Vec2) -> float:
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    a, b = shrink(a, b)
+    c, d = shrink(c, d)
+    o1, o2 = orient(a, b, c), orient(a, b, d)
+    o3, o4 = orient(c, d, a), orient(c, d, b)
+    if o1 * o2 < 0 and o3 * o4 < 0:
+        return True
+    ab = _v2_sub(b, a)
+    ab_len = _v2_len(ab)
+    if ab_len < 1e-9:
+        return False
+    # |orient| / ab_len is the point-to-line distance: both endpoints of cd
+    # within 0.3mm of ab's line means near-collinear; overlap iff cd's
+    # projection onto ab intersects the (0, 1) parameter span.
+    if abs(o1) < 0.3 * ab_len and abs(o2) < 0.3 * ab_len:
+        t1 = ((c[0] - a[0]) * ab[0] + (c[1] - a[1]) * ab[1]) / (ab_len * ab_len)
+        t2 = ((d[0] - a[0]) * ab[0] + (d[1] - a[1]) * ab[1]) / (ab_len * ab_len)
+        lo, hi = min(t1, t2), max(t1, t2)
+        return hi > 0.0 and lo < 1.0
+    return False
+
+
+def _seg_hits_box(p: Vec2, q: Vec2,
+                  box: tuple[float, float, float, float]) -> bool:
+    bx, by, bw, bh = box
+    if (bx <= p[0] <= bx + bw and by <= p[1] <= by + bh) or \
+       (bx <= q[0] <= bx + bw and by <= q[1] <= by + bh):
+        return True
+    corners = [(bx, by), (bx + bw, by), (bx + bw, by + bh), (bx, by + bh)]
+    return any(_segs_cross(p, q, c1, c2)
+               for c1, c2 in zip(corners, corners[1:] + corners[:1]))
+
+
+def _text_aabb(centre: Vec2, w: float, h: float,
+               angle_deg: float) -> tuple[float, float, float, float]:
+    theta = math.radians(angle_deg)
+    ww = abs(w * math.cos(theta)) + abs(h * math.sin(theta))
+    hh = abs(w * math.sin(theta)) + abs(h * math.cos(theta))
+    return (centre[0] - ww / 2, centre[1] - hh / 2, ww, hh)
+
+
+def _plan_dim_geometry(canvas: _Canvas, a: Vec2, b: Vec2, direction: Vec2,
+                       offset_mm: float, text: str) -> dict:
+    """Geometry for one dimension pushed off the measured segment along
+    ``direction`` (a projected world-axis unit vector)."""
+    off = _v2_scale(direction, offset_mm)
+    da, db = _v2_add(a, off), _v2_add(b, off)
+    gap, over = _v2_scale(direction, 0.8), _v2_scale(direction, 1.2)
+    ext = [(_v2_add(a, gap), _v2_add(da, over)),
+           (_v2_add(b, gap), _v2_add(db, over))]
+    axis = _v2_norm(_v2_sub(db, da))
     angle = math.degrees(math.atan2(-(db[1] - da[1]), db[0] - da[0]))
     if angle > 90 or angle < -90:
         angle += 180
-    label_pos = _v2_add(_v2_mid(da, db), _v2_scale(perp, side * 1.6))
-    canvas.text(label_pos, text, size=6.0, angle=angle)
+    label_pos = _v2_add(_v2_mid(da, db), _v2_scale(direction, 2.2))
+    canvas.pdf.set_font("Helvetica", size=_DIM_FONT)
+    tw = canvas.pdf.get_string_width(text)
+    text_box = _text_aabb((label_pos[0], label_pos[1] - _DIM_CAP / 2),
+                          tw, _DIM_CAP, angle)
+    return {"da": da, "db": db, "axis": axis, "ext": ext, "angle": angle,
+            "label_pos": label_pos, "text": text, "text_box": text_box,
+            "direction": direction}
+
+
+def _score_dim_geometry(canvas: _Canvas, geom: dict, away: Vec2) -> float:
+    """Collision cost of a candidate placement (lower is better)."""
+    score = 0.0
+    for seg in canvas.segments:
+        if _segs_cross(geom["da"], geom["db"], seg[0], seg[1]):
+            score += 3.0
+        if _seg_hits_box(seg[0], seg[1], geom["text_box"]):
+            score += 2.0
+        for e in geom["ext"]:
+            if _segs_cross(e[0], e[1], seg[0], seg[1]):
+                score += 1.0
+    for box in canvas.label_boxes:
+        if _boxes_overlap(geom["text_box"], box, 0.3):
+            score += 5.0
+    if canvas.bounds is not None:
+        bx, by, bw, bh = canvas.bounds
+        tx, ty, tw, th = geom["text_box"]
+        if tx < bx or ty < by or tx + tw > bx + bw or ty + th > by + bh:
+            score += 10.0
+    # Everything else equal, push towards the open side of the sheet.
+    score -= 0.5 * (geom["direction"][0] * away[0] + geom["direction"][1] * away[1])
+    return score
+
+
+def _plan_best_dim(canvas: _Canvas, proj: Projector, p3a: Vec3, p3b: Vec3,
+                   text: str, offset_mm: float, span_axes: list[int],
+                   draw_centre: Vec2) -> tuple[dict | None, float]:
+    """Best-scoring placement for a dimension between two 3D points.
+
+    Offset candidates are the world axes NOT spanned by the measured
+    segment (both signs), so the leader bars and dimension line stay on an
+    isometric plane. Falls back to the screen perpendicular only for fully
+    skew segments (all three axes spanned, e.g. an overridden diagonal).
+    """
+    a, b = proj.page(p3a), proj.page(p3b)
+    screen_axis = _v2_norm(_v2_sub(b, a))
+    if screen_axis == (0.0, 0.0):
+        return None, 0.0
+    dirs = _axis_screen_dirs(proj)
+    cands = [_v2_scale(dirs[i], sign)
+             for i in range(3) if i not in span_axes
+             for sign in (1.0, -1.0)]
+    cands = [d for d in cands
+             if abs(d[0] * screen_axis[0] + d[1] * screen_axis[1]) < 0.95]
+    if not cands:
+        perp = _v2_perp(screen_axis)
+        cands = [perp, _v2_scale(perp, -1.0)]
+    away = _v2_norm(_v2_sub(_v2_mid(a, b), draw_centre))
+    best, best_score = None, 0.0
+    for direction in cands:
+        geom = _plan_dim_geometry(canvas, a, b, direction, offset_mm, text)
+        score = _score_dim_geometry(canvas, geom, away)
+        if best is None or score < best_score:
+            best, best_score = geom, score
+    return best, best_score
+
+
+def _render_dim(canvas: _Canvas, geom: dict) -> None:
+    for e in geom["ext"]:
+        canvas.line(e[0], e[1], width=0.15, record=False)
+    canvas.line(geom["da"], geom["db"], width=0.2)  # recorded: later dims avoid it
+    _draw_arrowhead(canvas, geom["da"], geom["axis"])
+    _draw_arrowhead(canvas, geom["db"], _v2_scale(geom["axis"], -1.0))
+    canvas.text(geom["label_pos"], geom["text"], size=_DIM_FONT, angle=geom["angle"])
+    canvas.label_boxes.append(geom["text_box"])
+
+
+def _draw_dimension(canvas: _Canvas, proj: Projector, dim: Dimension,
+                    units_coords: str, draw_centre: Vec2, min_leg: float) -> None:
+    delta = tuple(t - f for f, t in zip(dim.p_from, dim.p_to))
+    span_axes = [i for i in range(3) if abs(delta[i]) >= min_leg]
+    # Magnitude only: the side is chosen by collision scoring, and an
+    # explicit sidecar offset_mm of 0 (flush on the run) is honoured.
+    offset_mm = abs(dim.offset_mm)
+    if len(span_axes) >= 2 and not dim.text:
+        _draw_offset_box(canvas, proj, dim, delta, span_axes,
+                         units_coords, draw_centre, offset_mm)
+        return
+    # Axis-aligned (or overridden-text / sub-readable) segment: one dimension.
+    geom, _ = _plan_best_dim(canvas, proj, dim.p_from, dim.p_to,
+                             dim.computed_text(units_coords),
+                             offset_mm, span_axes, draw_centre)
+    if geom is not None:
+        _render_dim(canvas, geom)
+
+
+def _offset_box_corners(p_from: Vec3, delta: Vec3,
+                        axes: list[int]) -> dict[frozenset, Vec3]:
+    """Corners of the offset rectangle/cuboid, keyed by the set of axes
+    already applied: 4 corners for two axes, 8 for three."""
+    corners: dict[frozenset, Vec3] = {}
+    for bits in range(1 << len(axes)):
+        applied = frozenset(ax for n, ax in enumerate(axes) if bits >> n & 1)
+        pt = list(p_from)
+        for ax in applied:
+            pt[ax] += delta[ax]
+        corners[applied] = tuple(pt)
+    return corners
+
+
+def _offset_box_edges(corners: dict[frozenset, Vec3]) -> list[tuple[Vec3, Vec3]]:
+    """Box edges connect corners whose applied-axis sets differ by one axis."""
+    keys = list(corners)
+    return [(corners[ka], corners[kb])
+            for i, ka in enumerate(keys) for kb in keys[i + 1:]
+            if len(ka ^ kb) == 1]
+
+
+def _draw_offset_box(canvas: _Canvas, proj: Projector, dim: Dimension,
+                     delta: Vec3, axes: list[int], units_coords: str,
+                     draw_centre: Vec2, offset_mm: float) -> None:
+    """Skew dimension: dashed offset rectangle (2 axes) or cuboid (3 axes),
+    dimensioning each axis-aligned leg of the least-collision corner path."""
+    corners = _offset_box_corners(dim.p_from, delta, axes)
+    for e3a, e3b in _offset_box_edges(corners):
+        a, b = proj.page(e3a), proj.page(e3b)
+        if _v2_len(_v2_sub(b, a)) > 0.6:
+            canvas.dashed(a, b, width=0.18, record=True)
+
+    inch = coord_to_inch_factor(units_coords)
+
+    best_order: tuple[int, ...] | None = None
+    best_cost = 0.0
+    for order in permutations(axes):
+        cost, applied, prev = 0.0, frozenset(), dim.p_from
+        for ax in order:
+            nxt = corners[applied | {ax}]
+            text = format_feet_inches(abs(delta[ax]) * inch)
+            _, leg_score = _plan_best_dim(canvas, proj, prev, nxt, text,
+                                          offset_mm, [ax], draw_centre)
+            cost += leg_score
+            applied, prev = applied | {ax}, nxt
+        if best_order is None or cost < best_cost:
+            best_order, best_cost = order, cost
+
+    # Draw the winning path leg by leg, re-picking each leg's side so a leg
+    # also avoids the legs already drawn before it.
+    applied, prev = frozenset(), dim.p_from
+    for ax in best_order or ():
+        nxt = corners[applied | {ax}]
+        text = format_feet_inches(abs(delta[ax]) * inch)
+        geom, _ = _plan_best_dim(canvas, proj, prev, nxt, text,
+                                 offset_mm, [ax], draw_centre)
+        if geom is not None:
+            _render_dim(canvas, geom)
+        applied, prev = applied | {ax}, nxt
 
 
 def _draw_arrowhead(canvas: _Canvas, tip: Vec2, direction: Vec2) -> None:
@@ -793,7 +1055,7 @@ def _draw_arrowhead(canvas: _Canvas, tip: Vec2, direction: Vec2) -> None:
     base = _v2_add(tip, _v2_scale(direction, 1.4))
     canvas.polyline([
         _v2_add(base, _v2_scale(perp, 0.45)), tip, _v2_add(base, _v2_scale(perp, -0.45)),
-    ], width=0.2)
+    ], width=0.2, record=False)
 
 
 # ---------------------------------------------------------------------------
@@ -843,8 +1105,7 @@ def _build_bom(doc: PcfDocument, comps: list[tuple[Component, str]]) -> dict:
 
 
 _CALLOUT_FONT = 6.0
-# Helvetica digit cap-height, mm, at _CALLOUT_FONT points (pt -> mm is 0.3528).
-_CALLOUT_CAP = _CALLOUT_FONT * 0.3528 * 0.72
+_CALLOUT_CAP = _cap_height_mm(_CALLOUT_FONT)
 
 
 def _draw_callouts(canvas: _Canvas, proj: Projector, comps, anchors, bom_rows,
@@ -916,6 +1177,25 @@ def _draw_callouts(canvas: _Canvas, proj: Projector, comps, anchors, bom_rows,
             leadered=True))
 
     return callouts
+
+
+def _draw_notes(canvas: _Canvas, notes: list[str], region: tuple) -> None:
+    """Numbered NOTES block, top-left of the drawing region (under the north
+    arrow). Its box is registered so dimensions and callouts route around it."""
+    rx, ry, _rw, _rh = region
+    x, y = rx + 2.0, ry + 22.0
+    pdf = canvas.pdf
+    pdf.set_font("Helvetica", style="B", size=6.5)
+    pdf.text(x, y, "NOTES:")
+    width = pdf.get_string_width("NOTES:")
+    line_h = 3.0
+    pdf.set_font("Helvetica", size=6.0)
+    for n, note in enumerate(notes, start=1):
+        text = f"{n}. {note}"[:70]
+        pdf.text(x, y + n * line_h, text)
+        width = max(width, pdf.get_string_width(text))
+    canvas.label_boxes.append(
+        (x - 1.0, y - 2.6, width + 2.0, line_h * len(notes) + 3.6))
 
 
 def _draw_overflow_warning(canvas: _Canvas, draw_region: tuple, which: str) -> None:
@@ -1072,7 +1352,13 @@ def _draw_title_block(canvas: _Canvas, doc: PcfDocument, options: RenderOptions,
                                                if doc.source_path else "")),
         ("DATE", printed_date), ("REV", options.revision),
     ]
-    col_w = (w - logo_w - 4) * (0.32 if options.requirements else 0.5)
+    # Split the width right of the logo between the two field columns and the
+    # optional DRAWING PROPERTIES / REQUIREMENTS list columns.
+    avail_w = w - logo_w - 4
+    n_lists = (1 if options.properties else 0) + (1 if options.requirements else 0)
+    fields_frac = {0: 1.0, 1: 0.64, 2: 0.5}[n_lists]
+    col_w = avail_w * fields_frac / 2
+    list_w = (avail_w * (1 - fields_frac) / n_lists) if n_lists else 0.0
     for n, (label, value) in enumerate(fields):
         col = n % 2
         row = n // 2
@@ -1083,14 +1369,24 @@ def _draw_title_block(canvas: _Canvas, doc: PcfDocument, options: RenderOptions,
         pdf.set_font("Helvetica", size=6.5)
         pdf.text(fx, fy + 3.0, str(value)[:52])
 
-    # Requirements / quality notes on the right end of the block.
+    # Drawing properties and requirements / quality notes on the right end.
+    list_x = fields_x + 2 * col_w + 4
+    if options.properties:
+        _draw_title_list(pdf, list_x, y, h, "DRAWING PROPERTIES",
+                         [f"{k}: {v}" for k, v in options.properties.items()])
+        list_x += list_w
     if options.requirements:
-        req_x = fields_x + 2 * col_w + 4
-        pdf.line(req_x - 2, y, req_x - 2, y + h)
-        pdf.set_font("Helvetica", size=5.0)
-        pdf.text(req_x, y + 4, "REQUIREMENTS")
-        pdf.set_font("Helvetica", size=5.2)
-        for n, line in enumerate(options.requirements[:6]):
-            pdf.text(req_x, y + 7.5 + n * 3.0, line[:60])
+        _draw_title_list(pdf, list_x, y, h, "REQUIREMENTS", options.requirements)
 
     canvas.text((x + w - 18, y + h - 2.0), "NOT TO SCALE", size=5.5)
+
+
+def _draw_title_list(pdf, x: float, y: float, h: float, heading: str,
+                     lines: list[str]) -> None:
+    """One headed list column in the title block (properties, requirements)."""
+    pdf.line(x - 2, y, x - 2, y + h)
+    pdf.set_font("Helvetica", size=5.0)
+    pdf.text(x, y + 4, heading)
+    pdf.set_font("Helvetica", size=5.2)
+    for n, line in enumerate(lines[:6]):
+        pdf.text(x, y + 7.5 + n * 3.0, str(line)[:60])

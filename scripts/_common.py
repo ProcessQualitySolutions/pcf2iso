@@ -25,6 +25,19 @@ from pcf import (  # noqa: E402
 )
 
 
+def parse_properties(pairs: list[str] | None) -> dict[str, str] | None:
+    """Turn repeated KEY=VALUE flags into an ordered dict (None if unused)."""
+    if not pairs:
+        return None
+    out: dict[str, str] = {}
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        if not sep or not key.strip():
+            raise SystemExit(f"--property expects KEY=VALUE, got: {pair!r}")
+        out[key.strip()] = value.strip()
+    return out
+
+
 def collect_pcf_files(args: list[str]) -> list[Path]:
     """Expand file and directory arguments into a sorted list of .pcf files."""
     out: list[Path] = []

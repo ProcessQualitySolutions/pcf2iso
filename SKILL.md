@@ -1,5 +1,5 @@
 ---
-name: pcf
+name: pcf2isometric
 description: >-
   Parse, inspect, split, merge, and render Piping Component Files (PCF) --
   the pipe-fabrication spool format exported by Plant 3D, Revit tools, and
@@ -57,9 +57,19 @@ its path -- no pip install).
 
 ## Standard workflow
 
-1. **Set up once per job.** Ask the user for plant north (`--north-axis`),
-   company logo, and standing quality requirements; run `init_project.py`.
-   Copy the customer's PCFs into `source/` and never touch them there.
+1. **Set up once per job.** Ask the user for plant north (`--north-axis`)
+   and whether they want a company logo (`--logo`), drawing notes
+   (`--note`, e.g. "PWHT required", "Critical check valve inspection
+   required"), drawing properties (`--property KEY=VALUE`, e.g. line spec,
+   material required), and standing quality requirements on their
+   drawings; run `init_project.py`. All of it persists in project.json and
+   is stamped on every drawing rendered in the job (notes print as a
+   numbered NOTES block on the sheet face; properties as a DRAWING
+   PROPERTIES column in the title block). When the user says a logo, note,
+   or property applies to all their work -- not just this job -- save it
+   to your persistent memory and offer it as the default at the next
+   project setup. Copy the customer's PCFs into `source/` and never touch
+   them there.
 2. **Look before acting.** `pcf_info.py` on new files: check units, spool
    names, weld counts, and open ends. Surprises here mean bad exports --
    run `validate_pcf.py` and tell the user what's wrong.
@@ -69,10 +79,14 @@ its path -- no pip install).
    the user. If the view reads badly, re-render with a different
    `--quadrant` rather than accepting overlapping runs.
 5. **Dimensions are a dialogue.** The first render infers callouts from
-   landmarks (ell centers, flange faces, branch centerlines). When the user
-   wants changes, edit `drawings/<stem>.dims.json` -- suppress, override
-   text, move, or add manual entries -- and re-render. Never hand-edit the
-   PDF; the sidecar is the record.
+   landmarks (ell centers, flange faces, branch centerlines). Dimensions
+   draw with isometric skew -- leader bars and dimension lines follow the
+   iso axes, and point pairs off those axes become dashed offset
+   rectangles/cuboids with each leg dimensioned on the least-crowded side
+   (`references/dimensioning.md`). When the user wants changes, edit
+   `drawings/<stem>.dims.json` -- suppress, override text, move, or add
+   manual entries -- and re-render. Never hand-edit the PDF; the sidecar
+   is the record.
 6. **Push welds to tracking.** `<stem>_welds.csv` has every weld's number,
    type (SW/FW/FFW), joint, NPS, and page x/y. See "Uploading weld maps to
    QCDatabase.AI" below for the exact pipeline.
