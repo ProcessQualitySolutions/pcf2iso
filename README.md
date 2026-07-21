@@ -1,5 +1,7 @@
 # pcf -- pipe spool manipulation and isometric rendering skill
 
+*Developed by the [qcdatabase.ai](https://qcdatabase.ai) team.*
+
 An AI-agent skill (Claude Code / Agent SDK) plus a standalone Python
 library for the pipe fabrication industry: parse, inspect, split, merge,
 and render **Piping Component Files (PCF)** -- the spool exchange format
@@ -15,14 +17,22 @@ license, with an AI agent driving the workflow.
 - **Deterministic cut lengths** -- END-POINT arithmetic with explicit weld
   gap accounting, PCF overrides (CUT-PIECE-LENGTH/-ALLOWANCE), per-end
   adjacency descriptions, and branch/olet positions along each piece.
-- **Split** a PCF at any weld or coordinate (mid-pipe cuts create two pipes
-  with new END-POINTs); **merge** PCFs with materials reconciliation and
-  NOT ADJACENT warnings.
+- **Source auditing** -- the workspace points at the CAD-managed export
+  folder (read-only), snapshots originals unaltered into `source/`, and
+  `check_source.py` diffs file list + content (fast) to catch re-exports.
+- **Split** a PCF into `_SHT_N` sheets by separation distance (deterministic
+  grouping, check-before-render), or at any weld or coordinate (mid-pipe
+  cuts create two pipes with new END-POINTs); **merge** PCFs with materials
+  reconciliation and NOT ADJACENT warnings. Sheets are derived files:
+  excluded from the source audit, and CSV exports come from the sheets.
 - **Render** single-line isometric PDFs: true-isometric projection,
-  user-chosen north axis and view quadrant, per-type fitting symbols,
-  square material callouts, in-place pipe cut labels, weld dots, BOM,
-  cut list, table-overflow "split this sheet" warning, company logo,
-  quality-requirement notes. BOM and cut list are also dumped to CSV.
+  not-to-scale by default (visual spans clamped into a readable range,
+  NOT TO SCALE stamp; numbers always stay true), user-chosen north axis
+  and view quadrant, per-type fitting symbols, square material callouts,
+  in-place pipe cut labels, weld dots, BOM, cut list, table-overflow
+  "split this sheet" warning, company logo, quality-requirement notes.
+  BOM and cut list are also dumped to CSV with
+  UNIQUE-COMPONENT-IDENTIFIER columns for meshing with tracking systems.
 - **Dimensional callouts** -- inferred from fabricator landmarks (ell
   centers, flange faces, branch centerlines), persisted to an editable
   `.dims.json` sidecar for human override, stable across re-renders.
@@ -38,9 +48,14 @@ license, with an AI agent driving the workflow.
 
 ```bash
 pip install fpdf2                      # only dependency, only for PDFs
-python scripts/init_project.py job1 --project "UNIT 4" --job 4711
-cp customer/*.pcf job1/source/
-python scripts/pcf_info.py job1/source/
+python scripts/init_project.py job1 --src-dir customer/Isometrics \
+    --project "UNIT 4" --job 4711      # or omit job1 for Isometrics/pcf2isometric
+python scripts/check_source.py --project job1 --pull    # snapshot originals
+python scripts/process_pcf.py job1/source/         # decide split scheme + plan
+python scripts/process_pcf.py job1/source/ --apply # split + render + CSVs, one run
+python scripts/pcf_info.py job1/source/            # per-file reconnaissance
+python scripts/split_by_key.py job1/source/        # manual survey of split keys
+python scripts/split_by_distance.py job1/source/line12.pcf   # geometric fallback
 python scripts/render_iso.py job1/source/ --quadrant NE
 python scripts/cut_lengths.py job1/source/ --csv job1/cuts.csv
 python scripts/split_pcf.py job1/source/line12.pcf --at weld:7 --names shop,field

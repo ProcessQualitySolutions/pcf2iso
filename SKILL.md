@@ -4,12 +4,15 @@ description: >-
   Parse, inspect, split, merge, and render Piping Component Files (PCF) --
   the pipe-fabrication spool format exported by Plant 3D, Revit tools, and
   Isogen-class systems. Use when the user works with .pcf files or pipe
-  spools: computing deterministic cut lengths with weld gaps, splitting a
-  line into shop/field spools, merging spools with adjacency checks,
-  generating single-line isometric PDF drawings (north direction, logo,
-  BOM, cut list, quality notes), adding/overriding dimensional callouts, or
-  capturing weld x/y positions for weld-map upload to QC systems. Bundles
-  the pcf Python library; only PDF output needs fpdf2.
+  spools: computing deterministic cut lengths with weld gaps, auditing a
+  CAD export folder for revised files, splitting a line into sheets by a
+  grouping attribute (SPOOL-IDENTIFIER, line number), by separation
+  distance, or into shop/field spools, merging spools with
+  adjacency checks, generating single-line isometric PDF drawings
+  (not-to-scale by default; north direction, logo, BOM, cut list, quality
+  notes), adding/overriding dimensional callouts, or capturing weld x/y
+  positions (with UNIQUE-COMPONENT-IDENTIFIERs) for weld-map upload to QC
+  systems. Bundles the pcf Python library; only PDF output needs fpdf2.
 license: MIT
 ---
 
@@ -21,7 +24,25 @@ geometry deterministically in Python (never estimate a number an agent
 could compute), and regenerate every derived artifact -- isometric PDF,
 weld-position CSV, dimension sidecar -- together, in one process.
 
-<sub>Built in the spirit of the weldb skill by qcdatabase.ai.</sub>
+*Built in the spirit of the weldb skill by qcdatabase.ai.*
+
+## Context safety -- hard rules
+
+A production PCF export can run to tens of thousands of lines; pulling one
+into the conversation has crashed sessions before. These rules are not
+optional:
+
+- **Never load a whole .pcf into context** -- no full-file Read, no cat,
+  no line-by-line walk. Every question (units, spools, welds, open ends,
+  split schemes) has a script that answers it in milliseconds per file.
+- If you genuinely must look at raw text -- a parse failure, an unknown
+  dialect -- read **at most the first 200 lines** (Read with a limit).
+  The header, units, first components, and the grouping attributes they
+  carry are all visible there; that is enough to orient, then go back to
+  the scripts.
+- The standard path is **one trigger pull**: `process_pcf.py` decides the
+  split, splits, renders, and writes every CSV in a single process. You
+  read its summary, never the files.
 
 ## Learn the format first
 
@@ -46,39 +67,82 @@ its path -- no pip install).
 
 | script | purpose |
 |---|---|
-| `scripts/init_project.py` | create a workspace (source/, working/, drawings/, project.json, wiki.md) |
+| `scripts/init_project.py` | create a workspace (source/, working/, drawings/, project.json, wiki.md); `--src-dir` points it at the CAD export folder |
+| `scripts/check_source.py` | the source audit: diff the CAD src folder against source/ (file list + content, fast); `--pull` snapshots new/changed files in |
 | `scripts/pcf_info.py` | reconnaissance: units, pipelines, spools, component tally, weld counts, open ends |
+| `scripts/process_pcf.py` | **the one-shot pipeline**: decide the split scheme (survey), split, render, export all CSVs in one process; at most two invocations per job (plan, then `--apply`) |
 | `scripts/cut_lengths.py` | deterministic cut list: point-distance lengths, weld gaps per end, branch positions |
-| `scripts/split_pcf.py` | split at a weld (`--at weld:N`) or coordinate; parts auto-render |
+| `scripts/split_by_key.py` | survey grouping attributes (spool id, line number) across whole folders in one fast pass, then split one sheet per value (`_SPL_<value>` sheets); the preferred split when a coherent key exists |
+| `scripts/split_by_distance.py` | sheet check + split: groups further apart than the split distance become `_SHT_N` sheets; the geometric fallback when no grouping key exists |
+| `scripts/split_pcf.py` | split at a weld (`--at weld:N`) or coordinate; parts auto-render as `_SHT_N` sheets |
 | `scripts/merge_pcf.py` | merge files; item-code reconciliation; NOT ADJACENT warnings |
-| `scripts/render_iso.py` | PCF -> isometric PDF + `_welds.csv` + `.dims.json` |
+| `scripts/render_iso.py` | PCF -> isometric PDF + `_welds.csv` + `_bom.csv` + `_cuts.csv` + `.dims.json` |
 | `scripts/validate_pcf.py` | structure/geometry lint; non-zero exit on errors (CI gate) |
 | `scripts/weld_positions_to_canvas.py` | scale weld page positions to canvas pixels for weld-map upload |
 
 ## Standard workflow
 
-1. **Set up once per job.** Ask the user for plant north (`--north-axis`)
-   and whether they want a company logo (`--logo`), drawing notes
-   (`--note`, e.g. "PWHT required", "Critical check valve inspection
-   required"), drawing properties (`--property KEY=VALUE`, e.g. line spec,
-   material required), and standing quality requirements on their
-   drawings; run `init_project.py`. All of it persists in project.json and
-   is stamped on every drawing rendered in the job (notes print as a
-   numbered NOTES block on the sheet face; properties as a DRAWING
-   PROPERTIES column in the title block). When the user says a logo, note,
-   or property applies to all their work -- not just this job -- save it
-   to your persistent memory and offer it as the default at the next
-   project setup. Copy the customer's PCFs into `source/` and never touch
-   them there.
-2. **Look before acting.** `pcf_info.py` on new files: check units, spool
-   names, weld counts, and open ends. Surprises here mean bad exports --
-   run `validate_pcf.py` and tell the user what's wrong.
-3. **Manipulate in working/.** Splits and merges read from anywhere but
+1. **Set up once per job.** PCF exports usually live in a structured
+   CAD/Autodesk resource folder -- never write into it. Ask the user where
+   outputs should go: the default is a `pcf2isometric` workspace inside
+   that folder (`init_project.py --src-dir <folder>` with no root
+   argument); a user-selected folder anywhere else works too
+   (`init_project.py <root> --src-dir <folder>`). If they pick a custom
+   location, save the src-folder -> workspace mapping to your persistent
+   memory -- the workspace is not discoverable from the PCF paths, and the
+   next session must find it again. Also ask for plant north
+   (`--north-axis`) and whether they want a company logo (`--logo`),
+   drawing notes (`--note`, e.g. "PWHT required"), drawing properties
+   (`--property KEY=VALUE`, e.g. line spec), and standing quality
+   requirements; it all persists in project.json and is stamped on every
+   drawing in the job (notes print as a numbered NOTES block on the sheet
+   face; properties as a DRAWING PROPERTIES column in the title block).
+   When the user says a logo, note, or property applies to all their work
+   -- not just this job -- save it to your persistent memory and offer it
+   as the default at the next project setup.
+2. **Audit the source, then look.** `check_source.py --pull` snapshots the
+   CAD folder's PCFs unaltered into `source/`; run it (without `--pull`
+   first if you just want the report) at the start of every session -- it
+   is the revision audit, a fast file-list + content diff that catches CAD
+   re-exports. Then `pcf_info.py` on new files: check units, spool names,
+   weld counts, and open ends. Surprises here mean bad exports -- run
+   `validate_pcf.py` and tell the user what's wrong.
+3. **Pull the trigger with `process_pcf.py`.** One command runs the whole
+   job: `process_pcf.py source/ --json`. It walks the decision ladder
+   (explicit `--key`/`--distance` -> the project's persisted `split_key`
+   -> a survey of every attribute across all files -> distance fallback),
+   splits, renders, and writes the welds/BOM/cuts CSVs in a single
+   process. Files that come out as one sheet render immediately. Read the
+   status and act:
+   - `needs_decision` -- several plausible grouping keys disagree on
+     granularity (spool-level vs line-level). Show the user the ranked
+     candidates and sheet counts, ask which they want, re-run with
+     `--key <choice> --apply`.
+   - `needs_confirmation` -- a split is proposed but not yet authorized.
+     Ask **"Would you like me to split this into N drawings?"**, then
+     re-run with `--apply`. With project `auto_split` true it never
+     stops here.
+   - `ok` -- everything is rendered; present the drawings.
+   A survey-decided key that gets applied is persisted as the job's
+   `split_key` automatically, so later sessions are one invocation. The
+   survey scores keys by *cohesion* (each value one connected island of
+   piping -- the signature of a true spool/line key) and never proposes
+   low-cohesion repeats like ITEM-CODE; unlabelled welds and gap
+   couplings ride with their nearest connected neighbour, by geometry,
+   not inference. The fine-grained tools (`split_by_key.py` survey/check,
+   `split_by_distance.py`) remain for manual control, and a distance
+   result full of single-component sheets means a key split was the right
+   answer -- ask the user rather than shipping confetti.
+4. **Manipulate in working/.** Splits and merges read from anywhere but
    write to `working/`, archive what they replace, and render immediately.
-4. **Render and iterate.** `render_iso.py` produces the PDF; present it to
+   Any split, for any reason, produces `_SHT_N` sheets: they are derived
+   files, excluded from the source audit, and **every CSV export or upload
+   comes from the sheets, never the master PCF**.
+5. **Render and iterate.** `render_iso.py` produces the PDF; present it to
    the user. If the view reads badly, re-render with a different
-   `--quadrant` rather than accepting overlapping runs.
-5. **Dimensions are a dialogue.** The first render infers callouts from
+   `--quadrant` rather than accepting overlapping runs. Drawings are
+   schematic (NOT TO SCALE) by default -- see below.
+6. **Dimensions are a dialogue.** The first render infers callouts from
    landmarks (ell centers, flange faces, branch centerlines). Dimensions
    draw with isometric skew -- leader bars and dimension lines follow the
    iso axes, and point pairs off those axes become dashed offset
@@ -87,9 +151,12 @@ its path -- no pip install).
    `drawings/<stem>.dims.json` -- suppress, override text, move, or add
    manual entries -- and re-render. Never hand-edit the PDF; the sidecar
    is the record.
-6. **Push welds to tracking.** `<stem>_welds.csv` has every weld's number,
-   type (SW/FW/FFW), joint, NPS, and page x/y. See "Uploading weld maps to
-   QCDatabase.AI" below for the exact pipeline.
+7. **Push welds to tracking.** `<stem>_welds.csv` has every weld's number,
+   type (SW/FW/FFW), joint, NPS, page x/y, and the weld record's
+   UNIQUE-COMPONENT-IDENTIFIER (`uci` column -- also in the BOM and cuts
+   CSVs) so tracking-system rows mesh back to the exact CAD component. See
+   "Uploading weld maps to QCDatabase.AI" below for the exact pipeline.
+   When the drawing was split, upload from the `_SHT_N` sheets' CSVs.
 
 ## Cut lengths are arithmetic, not inference
 
@@ -103,11 +170,49 @@ numbers to match expectations.
 
 ## Splitting and merging
 
-Split points: `--at weld:N` (numbers come from pcf_info.py or the rendered
-drawing) or `--at "x,y,z"` (native units; mid-pipe points cut the pipe into
-two pieces with new END-POINTs). Merging warns NOT ADJACENT with the actual
-gap distance when models don't touch -- relay that warning to the user, it
-usually means they picked the wrong files. Unit mismatches refuse to merge.
+Three split tools, two derived-sheet name forms:
+
+- **By key** (`split_by_key.py`): the preferred split. One sheet per
+  distinct value of a grouping attribute (`--key SPOOL-IDENTIFIER`, a
+  line-number field, or the pseudo-key `PIPELINE-REFERENCE` for one sheet
+  per pipeline block). Run it with no `--key` to *survey* candidates
+  across a whole folder in one pass. Components missing the key (bare
+  welds, gap couplings) ride with their nearest connected neighbour.
+  Sheets are named `<stem>_SPL_<value>.pcf` so the spool id is right in
+  the filename. Deterministic; scales to hundreds of spools in seconds --
+  splitting AND rendering an 89-spool master takes ~2 s.
+- **By distance** (`split_by_distance.py`): the geometric fallback --
+  components within the split distance (default 1 inch / 25 mm by units)
+  stay together, groups further apart become separate `_SHT_N` sheets.
+  Many single-component sheets in its check output means the distance
+  scheme is wrong for that export; survey for a key instead.
+- **At a point** (`split_pcf.py`): `--at weld:N` (numbers come from
+  pcf_info.py or the rendered drawing) or `--at "x,y,z"` (native units;
+  mid-pipe points cut the pipe into two pieces with new END-POINTs).
+  Writes `_SHT_N` sheets.
+
+Every split writes into working/. The `_SHT_N` / `_SPL_<value>` suffix is
+how the tools know a file is a derived sheet: check_source.py excludes
+them from the source audit (and flags one found in source/ or the CAD
+folder as a problem), and CSV exports/uploads always come from the
+sheets, never the master. Don't rename sheets to hide the suffix.
+
+Merging warns NOT ADJACENT with the actual gap distance when models don't
+touch -- relay that warning to the user, it usually means they picked the
+wrong files. Unit mismatches refuse to merge.
+
+## Not to scale by default
+
+Drawings render schematic: each visual pipe/nipple span is clamped into a
+readable range (8-70 mm on the page) and the sheet is stamped **NOT TO
+SCALE** bottom-left. This is *rendering only* -- cut-piece lengths,
+dimension callout values, BOM totals, and the weld CSV's world coordinates
+are always computed from the true model and never change; only the picture
+is stretched or compressed for readability. `render_iso.py --to-scale`
+disables it for one render; `"not_to_scale": false` in project.json makes
+true-scale the job default; `--nts-min-mm` / `--nts-max-mm` tune the range.
+If a user asks why a short nipple looks long (or a long run looks short),
+this is the answer -- point them at the printed dimensions.
 
 ## Always render on save
 
@@ -216,9 +321,16 @@ why the working files look the way they do.
 
 ## Prefer one process over many
 
-Pass many files to one invocation (`render_iso.py working/*.pcf`) instead
-of looping. Use `--json` outputs (`pcf_info.py --json`,
-`cut_lengths.py --json`) when you need data, not prose.
+Pass many files to one invocation (`process_pcf.py source/ --apply`,
+`render_iso.py working/*.pcf`) instead of looping. Use `--json` outputs
+(`process_pcf.py --json`, `pcf_info.py --json`, `cut_lengths.py --json`,
+`split_by_key.py --json`) when you need data, not prose. Never read a
+PCF file line-by-line to answer a question a script already answers --
+the survey/info/check tools cover units, spools, split schemes, welds,
+and open ends in milliseconds per file, and on jobs with hundreds of
+spools that difference is hours. (Benchmark: deciding the scheme,
+splitting an 805-component master into 89 spool sheets, and rendering
+all 89 drawings with CSVs is one `--apply` run, ~2 s.)
 
 ## Library API
 

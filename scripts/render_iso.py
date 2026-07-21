@@ -25,11 +25,23 @@ value to project.json, and re-renders -- so the preference sticks for every
 future drawing and for the weld positions exported to weld tracking.
 --balloon-spread sets an absolute factor (1.0 = default, range 0.4-3.0).
 
+Scale: drawings are schematic (NOT TO SCALE) by default -- pipe runs are
+compressed/stretched into a readable range and the sheet is stamped NOT TO
+SCALE bottom-left. This warps only the picture; cut lengths, BOM totals and
+dimension text always come from the true model. --to-scale disables it for
+a render (or set "not_to_scale": false in project.json for the whole job).
+
+Before rendering, each non-sheet file is checked for disconnected piping
+groups (the split_by_distance.py check); a file that separates into
+multiple drawings prints a warning -- split it first rather than rendering
+a sheet with disjoint spools.
+
 Examples:
     python render_iso.py job/working/*.pcf
     python render_iso.py spool.pcf --quadrant SE --logo shop_logo.png
     python render_iso.py spool.pcf --spread-welds
     python render_iso.py spool.pcf --balloon-spread 1.0   # reset spacing
+    python render_iso.py spool.pcf --to-scale             # true-scale render
 """
 
 from __future__ import annotations
@@ -39,7 +51,15 @@ from pathlib import Path
 
 from _common import collect_pcf_files, load_or_exit, parse_properties, render_artifacts
 
-from pcf import find_project_root, load_config, log_to_wiki, save_config  # noqa: E402
+from pcf import (  # noqa: E402
+    ConnectivityGraph,
+    default_split_distance,
+    find_project_root,
+    is_sheet_pcf,
+    load_config,
+    log_to_wiki,
+    save_config,
+)
 
 _SPREAD_STEP = 1.35
 
@@ -75,6 +95,24 @@ def _resolve_balloon_spread(args, first_path) -> float | None:
                           f"(was {current:.2f}x) - applies to all future renders")
         print(f"balloon spacing {current:.2f}x -> {value:.2f}x (saved to project.json)")
     return value
+
+
+def _warn_if_needs_split(doc, path) -> None:
+    """Cheap disconnected-groups check before rendering a master file."""
+    if is_sheet_pcf(path):
+        return  # sheets are single groups by construction
+    root = find_project_root(path)
+    config = load_config(root) if root else None
+    distance = (config.split_distance if config and config.split_distance
+                else default_split_distance(doc.units_coords))
+    comps = doc.real_components()
+    if not comps:
+        return
+    groups = ConnectivityGraph(comps, distance).connected_sets()
+    if len(groups) > 1:
+        print(f"WARNING: {path.name} separates into {len(groups)} drawings at "
+              f"{distance:g} {doc.units_coords} -- run split_by_distance.py "
+              "before rendering (sheets get _SHT_N names and their own CSVs)")
 
 
 def main(argv=None) -> int:
@@ -115,6 +153,19 @@ def main(argv=None) -> int:
                         help="spread balloons further apart (x1.35 per use); saved to project.json")
     parser.add_argument("--pack-welds", action="count", default=0,
                         help="pack balloons closer together (/1.35 per use); saved to project.json")
+    scale_group = parser.add_mutually_exclusive_group()
+    scale_group.add_argument("--to-scale", action="store_true",
+                             help="render true to scale (no NOT TO SCALE stamp, "
+                                  "no visual length adjustment)")
+    scale_group.add_argument("--not-to-scale", action="store_true",
+                             help="force the schematic not-to-scale render "
+                                  "(the default unless project.json disables it)")
+    parser.add_argument("--nts-min-mm", type=float, metavar="MM",
+                        help="minimum visual pipe/nipple length on the page "
+                             "(not-to-scale mode, default 8)")
+    parser.add_argument("--nts-max-mm", type=float, metavar="MM",
+                        help="maximum visual pipe run length on the page "
+                             "(not-to-scale mode, default 70)")
     args = parser.parse_args(argv)
 
     files = collect_pcf_files(args.paths)
@@ -135,12 +186,17 @@ def main(argv=None) -> int:
         "show_dimensions": False if args.no_dims else None,
         "detect_ffw": True if args.detect_ffw else None,
         "balloon_spread": balloon_spread,
+        "not_to_scale": (False if args.to_scale
+                         else True if args.not_to_scale else None),
+        "nts_min_mm": args.nts_min_mm,
+        "nts_max_mm": args.nts_max_mm,
     }
     overrides = {k: v for k, v in overrides.items() if v is not None}
 
     out_dir = Path(args.out_dir) if args.out_dir else None
     for path in files:
         doc = load_or_exit(path)
+        _warn_if_needs_split(doc, path)
         result, (pdf_path, csv_path, dims_path, bom_path, cuts_path) = render_artifacts(
             doc, path, overrides, out_dir
         )

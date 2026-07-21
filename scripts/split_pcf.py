@@ -7,10 +7,12 @@ A split point can be:
   --at weld:N      weld number N as reported by pcf_info.py / the drawing
 
 Every part is written to the project's working/ folder (or --out-dir) as
-<stem>_part1.pcf, _part2.pcf, ... and immediately rendered so the drawing,
-weld CSV, and dims sidecar are born in sync. Use --names to control part
-stems. Sources are read-only; re-running overwrites previous parts only
-after archiving them.
+<stem>_SHT_1.pcf, _SHT_2.pcf, ... and immediately rendered so the drawing,
+weld CSV, and dims sidecar are born in sync. The _SHT_N suffix marks a
+DERIVED split sheet: excluded from the source audit (check_source.py), and
+all CSV exports/uploads must come from the sheets, never the master file.
+Use --names to control part stems (e.g. shop/field). Sources are read-only;
+re-running overwrites previous parts only after archiving them.
 
 Examples:
     python split_pcf.py job/source/line12.pcf --at weld:7
@@ -84,7 +86,7 @@ def main(argv=None) -> int:
 
     written = []
     for n, part in enumerate(result.parts, start=1):
-        stem = names[n - 1].strip() if names else f"{source.stem}_part{n}"
+        stem = names[n - 1].strip() if names else f"{source.stem}_SHT_{n}"
         target = out_dir / f"{stem}.pcf"
         if target.exists():
             archived = archive_file(target)

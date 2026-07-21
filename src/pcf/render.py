@@ -92,6 +92,14 @@ class RenderOptions:
     # Controls the leadered material (item-number) callouts; weld dots and
     # in-place pipe labels are fixed to geometry and never move.
     balloon_spread: float = 1.0
+    # Schematic (not-to-scale) drawing: pipe/nipple runs are compressed or
+    # stretched so every visible span lands between nts_min_mm and nts_max_mm
+    # on the page, and the sheet is stamped NOT TO SCALE. This warps ONLY the
+    # picture -- cut lengths, BOM totals, and dimension text are computed from
+    # the true 3D model and never change.
+    not_to_scale: bool = True
+    nts_min_mm: float = 8.0
+    nts_max_mm: float = 70.0
 
 
 @dataclass
@@ -108,6 +116,7 @@ class WeldPosition:
     pipeline: str
     description: str | None
     neighbors: str
+    uci: str = ""        # UNIQUE-COMPONENT-IDENTIFIER of the weld record
 
 
 @dataclass
@@ -119,6 +128,7 @@ class BomLine:
     qty: int
     length_in: float     # total length for PIPE rows (inches); 0 otherwise
     weight: float
+    ucis: str = ""       # ";"-joined UNIQUE-COMPONENT-IDENTIFIERs in the row
 
 
 @dataclass
@@ -176,11 +186,17 @@ class Projector:
     def __init__(self, options: RenderOptions):
         self.north_axis = options.north_axis
         self.quadrant = options.quadrant
+        # Optional not-to-scale warp: a monotonic per-axis world-coordinate
+        # remap applied before projection. Directions and topology survive;
+        # only drawn span lengths change.
+        self.warp = None
         # Page transform, set by fit():
         self.scale = 1.0
         self.offset = (0.0, 0.0)
 
     def raw(self, p: Vec3) -> Vec2:
+        if self.warp is not None:
+            p = self.warp(p)
         e, n = _orient_plan(p[0], p[1], self.north_axis)
         e, n = _rotate_quadrant(e, n, self.quadrant)
         sx = (e + n) * _COS30
@@ -213,6 +229,64 @@ class Projector:
         sx = (e + n) * _COS30
         sy = (e - n) * _SIN30
         return math.degrees(math.atan2(-sy, sx))
+
+
+# ---------------------------------------------------------------------------
+# Not-to-scale warp
+#
+# Schematic isometrics compress long runs and stretch short nipples so the
+# drawing stays readable. The warp is a monotonic piecewise-linear remap of
+# each world axis: the gap between adjacent coordinate planes is clamped so
+# its projected length lands in [nts_min_mm, nts_max_mm]. Monotonic per-axis
+# mapping preserves topology exactly -- everything that touched still
+# touches, parallel runs stay parallel and ordered -- while sub-gap features
+# (modelled 1/16" weld root gaps) are left untouched so they don't balloon
+# into visible openings. RENDERING ONLY: cut lengths, BOM totals, and
+# dimension text are always computed from the true model coordinates.
+
+_NTS_ITERATIONS = 3
+# World gaps at or below this (inches) are never stretched: weld root gaps
+# and other modelling artifacts must stay visually negligible.
+_NTS_TINY_INCHES = 0.30
+
+
+def _build_nts_warp(points: list[Vec3], scale: float, min_mm: float,
+                    max_mm: float, tiny_world: float):
+    """Monotonic per-axis remap; distances are clamped via the current page
+    scale (mm targets / scale = world-unit targets)."""
+    from bisect import bisect_right
+
+    min_world = min_mm / scale
+    max_world = max(max_mm, min_mm) / scale
+    axes: list[tuple[list[float], list[float]]] = []
+    for ax in range(3):
+        vals = sorted({round(p[ax], 6) for p in points})
+        src = [vals[0]]
+        dst = [vals[0]]
+        for v in vals[1:]:
+            gap = v - src[-1]
+            if gap > tiny_world:
+                gap = min(max(gap, min_world), max_world)
+            src.append(v)
+            dst.append(dst[-1] + gap)
+        axes.append((src, dst))
+
+    def _remap(src: list[float], dst: list[float], v: float) -> float:
+        if v <= src[0]:
+            return dst[0] + (v - src[0])
+        if v >= src[-1]:
+            return dst[-1] + (v - src[-1])
+        i = bisect_right(src, v)
+        span = src[i] - src[i - 1]
+        t = (v - src[i - 1]) / span if span > 0 else 0.0
+        return dst[i - 1] + t * (dst[i] - dst[i - 1])
+
+    def warp(p: Vec3) -> Vec3:
+        return (_remap(axes[0][0], axes[0][1], p[0]),
+                _remap(axes[1][0], axes[1][1], p[1]),
+                _remap(axes[2][0], axes[2][1], p[2]))
+
+    return warp
 
 
 # ---------------------------------------------------------------------------
@@ -413,6 +487,17 @@ def render_pdf(
     projector = Projector(options)
     projector.fit(all_points, draw_region)
 
+    if options.not_to_scale and len(all_points) > 1:
+        # Fixed-count iteration: the warp targets depend on the page scale
+        # and the scale depends on the warped extents, so refit a few times.
+        # Deterministic -- same model and options always converge identically.
+        tiny_world = _NTS_TINY_INCHES / coord_to_inch_factor(doc.units_coords)
+        for _ in range(_NTS_ITERATIONS):
+            projector.warp = _build_nts_warp(
+                all_points, projector.scale,
+                options.nts_min_mm, options.nts_max_mm, tiny_world)
+            projector.fit(all_points, draw_region)
+
     draw_centre = (draw_region[0] + draw_region[2] / 2,
                    draw_region[1] + draw_region[3] / 2)
 
@@ -443,11 +528,16 @@ def render_pdf(
             world_x=weld.x, world_y=weld.y, world_z=weld.z,
             pipeline=weld.pipeline, description=weld.description,
             neighbors=" | ".join(weld.neighbors),
+            uci=weld.uci or "",
         ))
 
     # ---- notes (before dims/callouts so both route around the block) -------
     if options.notes:
         _draw_notes(canvas, options.notes, draw_region)
+
+    # ---- NOT TO SCALE stamp (registered early so callouts route around) ----
+    if options.not_to_scale:
+        _draw_nts_stamp(canvas, draw_region)
 
     # ---- dimensions --------------------------------------------------------
     dimensions: list[Dimension] = []
@@ -501,7 +591,8 @@ def render_pdf(
     bom_lines = [
         BomLine(item=str(r["item"]), description=r["description"], nps=r["nps"],
                 cls=r["class"], qty=r["qty"], length_in=round(r["length_in"], 3),
-                weight=round(r["weight"], 3))
+                weight=round(r["weight"], 3),
+                ucis=";".join(sorted(r["_ucis"])))
         for r in sorted(bom_rows.values(), key=lambda r: _item_sort_key(r["item"]))
     ]
 
@@ -1090,11 +1181,13 @@ def _build_bom(doc: PcfDocument, comps: list[tuple[Component, str]]) -> dict:
                 "order": order, "item": comp.item_code or "?",
                 "description": description, "nps": nps, "class": cls,
                 "qty": 0, "length_in": 0.0, "weight": 0.0,
-                "_callout_ids": set(),
+                "_callout_ids": set(), "_ucis": set(),
             }
             order += 1
         row["qty"] += 1
         row["_callout_ids"].add(idx)
+        if comp.uci:
+            row["_ucis"].add(comp.uci)
         if comp.weight:
             row["weight"] += comp.weight
         if cls == "PIPE":
@@ -1196,6 +1289,19 @@ def _draw_notes(canvas: _Canvas, notes: list[str], region: tuple) -> None:
         width = max(width, pdf.get_string_width(text))
     canvas.label_boxes.append(
         (x - 1.0, y - 2.6, width + 2.0, line_h * len(notes) + 3.6))
+
+
+def _draw_nts_stamp(canvas: _Canvas, region: tuple) -> None:
+    """Bold NOT TO SCALE stamp, bottom-left of the drawing area. Its box is
+    registered so callouts and dimensions route around it."""
+    rx, ry, _rw, rh = region
+    pdf = canvas.pdf
+    text = "NOT TO SCALE"
+    pdf.set_font("Helvetica", style="B", size=8.5)
+    width = pdf.get_string_width(text)
+    x, y = rx + 2.0, ry + rh - 2.5
+    pdf.text(x, y, text)
+    canvas.label_boxes.append((x - 1.0, y - 4.0, width + 2.0, 5.5))
 
 
 def _draw_overflow_warning(canvas: _Canvas, draw_region: tuple, which: str) -> None:
@@ -1378,7 +1484,8 @@ def _draw_title_block(canvas: _Canvas, doc: PcfDocument, options: RenderOptions,
     if options.requirements:
         _draw_title_list(pdf, list_x, y, h, "REQUIREMENTS", options.requirements)
 
-    canvas.text((x + w - 18, y + h - 2.0), "NOT TO SCALE", size=5.5)
+    if options.not_to_scale:
+        canvas.text((x + w - 18, y + h - 2.0), "NOT TO SCALE", size=5.5)
 
 
 def _draw_title_list(pdf, x: float, y: float, h: float, heading: str,

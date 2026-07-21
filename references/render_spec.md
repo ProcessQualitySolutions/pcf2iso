@@ -26,6 +26,26 @@ The model is uniformly scaled and centred into the drawing region
 (left ~76% x top ~84% of the sheet inside the border) with margin reserved
 for callouts and dimensions.
 
+## Not to scale (default)
+
+Real spools mix 40-foot runs with 2-inch nipples; drawn true to scale the
+nipples vanish. `RenderOptions.not_to_scale` (default true, project.json
+`not_to_scale`, `render_iso.py --to-scale` to disable) applies a
+**monotonic piecewise-linear warp to each world axis before projection**:
+the gap between adjacent coordinate planes is clamped so its projected
+length lands in `[nts_min_mm, nts_max_mm]` (defaults 8/70 mm). Monotonic
+per-axis mapping preserves topology exactly -- everything that touched
+still touches, parallel runs stay parallel and ordered, axis directions
+are unchanged -- and sub-gap features (the modelled 1/16" weld root gaps)
+are never stretched. A bold **NOT TO SCALE** stamp is drawn bottom-left of
+the drawing area (its box is registered so callouts route around it).
+
+**The warp is rendering only.** Cut lengths, BOM totals, and dimension
+text are computed from the true 3D model and never change; weld CSV
+`world_x/y/z` stay true while the page x/y follow the warped picture (so
+the weld-map upload matches what is drawn). With `not_to_scale` false the
+warp and both NOT TO SCALE texts are omitted.
+
 ## Symbols (dispatch by component class)
 
 | class | symbol |
@@ -94,8 +114,8 @@ upload -- the tracking system places its own balloons from there.
 - **Title block** (bottom ~16%): logo or company lines | PROJECT, JOB,
   LINE, DRAWING NO., DATE, REV | DRAWING PROPERTIES (key/value pairs from
   `RenderOptions.properties` / project.json `properties` / `--property
-  KEY=VALUE`, e.g. `LINE SPEC: CS150`) | REQUIREMENTS notes | NOT TO
-  SCALE.
+  KEY=VALUE`, e.g. `LINE SPEC: CS150`) | REQUIREMENTS notes | a small
+  NOT TO SCALE tag (only when `not_to_scale` is on).
 - **North arrow** top-left, direction computed from the projection.
 
 ## Artifacts
@@ -104,7 +124,8 @@ Every render writes a full data dump next to the PDF so the project folder
 is a self-contained database, not just drawings:
 
 - `<stem>_welds.csv` -- one row per weld (number, label, joint, NPS, dot
-  page x/y, page size, 3D xyz, pipeline, neighbours, and a trailing
+  page x/y, page size, 3D xyz, pipeline, the weld record's
+  UNIQUE-COMPONENT-IDENTIFIER in a `uci` column, neighbours, and a trailing
   `map_item_id` column). The render leaves `map_item_id` empty -- this tool
   owns no weld identity; `weld_number` is only a provisional file-order
   ordinal. The tracking system's stable id is stamped in later by
@@ -113,13 +134,20 @@ is a self-contained database, not just drawings:
   that survives a re-render). See SKILL.md, "Weld identity lives in the
   tracking system".
 - `<stem>_bom.csv` -- the bill of materials, mirroring the on-sheet panel
-  (item, description, NPS, class, qty, length text + inches, weight).
+  (item, description, NPS, class, qty, length text + inches, weight, and a
+  `ucis` column: the ";"-joined UNIQUE-COMPONENT-IDENTIFIERs aggregated
+  into the row).
 - `<stem>_cuts.csv` -- the cut list, longest first, one row per fabricated
   pipe piece (label, item code, spool, NPS, cut length, both ends'
-  connection / neighbour / weld gap, direction, source).
+  connection / neighbour / weld gap, direction, source, and the piece's
+  `uci`).
 
-All three are produced together by `render_artifacts()` (in `_common.py`),
-so a PCF is never rendered without its derived data staying in sync.
+The UCI columns let downstream systems (weld tracking, ERP) mesh CSV rows
+back to the exact CAD component. All three files are produced together by
+`render_artifacts()` (in `_common.py`), so a PCF is never rendered without
+its derived data staying in sync. **When a master PCF has been split into
+`_SHT_N` sheets, the sheets' CSVs are the deliverables -- never export or
+upload from the master file's artifacts.**
 
 ## Paper
 

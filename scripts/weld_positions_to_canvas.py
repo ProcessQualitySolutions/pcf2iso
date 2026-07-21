@@ -95,6 +95,7 @@ def main(argv=None) -> int:
                 "nps": row["nps"],
                 "pipeline": row["pipeline"],
                 "description": row["description"],
+                "uci": row.get("uci", ""),
                 "neighbors": row["neighbors"],
                 "world_xyz": [float(row["world_x"]), float(row["world_y"]),
                               float(row["world_z"])],

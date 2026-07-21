@@ -20,6 +20,7 @@ an archive/ subfolder rather than being removed.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -33,6 +34,33 @@ SOURCE_DIR = "source"
 WORKING_DIR = "working"
 DRAWINGS_DIR = "drawings"
 ARCHIVE_DIR = "archive"
+# Default name for a workspace created beside/inside a CAD-managed export
+# folder (the folder itself is never touched -- outputs live here).
+DEFAULT_WORKSPACE_NAME = "pcf2isometric"
+
+# Split sheets are derived files: <parent stem>_SHT_<n>.pcf for geometric
+# splits, <parent stem>_SPL_<value>.pcf for key-based (spool/line) splits.
+# They are never sources, never snapshot targets, and never part of the
+# source audit.
+SHEET_RE = re.compile(r"_SHT_(\d+)$", re.IGNORECASE)
+KEY_SHEET_RE = re.compile(r"_SPL_.+$", re.IGNORECASE)
+
+
+def is_sheet_pcf(path: str | Path) -> bool:
+    """True for derived split-sheet files (_SHT_<n> or _SPL_<value>)."""
+    stem = Path(path).stem
+    return SHEET_RE.search(stem) is not None or KEY_SHEET_RE.search(stem) is not None
+
+
+def sheet_parent_stem(path: str | Path) -> str:
+    """The originating file's stem for a sheet path (identity otherwise)."""
+    return KEY_SHEET_RE.sub("", SHEET_RE.sub("", Path(path).stem))
+
+
+def sanitize_sheet_value(value: str) -> str:
+    """A grouping value made filename-safe for _SPL_<value> sheet names."""
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", value.strip()).strip("-_.")
+    return (safe or "NONE")[:48]
 
 
 @dataclass
@@ -54,6 +82,25 @@ class ProjectConfig:
     # Balloon crowding preference; adjusted semantically via
     # render_iso.py --spread-welds / --pack-welds and remembered per job.
     balloon_spread: float = 1.0
+    # The CAD-managed folder the customer's PCF exports live in (absolute, or
+    # relative to the project root). The tools only ever READ from it;
+    # check_source.py compares it against source/ and pulls copies in.
+    src_dir: str | None = None
+    # Sheet-splitting policy: split_by_distance.py separates piping groups
+    # further apart than split_distance (native units; null = 1 inch / 25 mm
+    # by the file's units). With auto_split true the agent applies a needed
+    # split without asking first.
+    split_distance: float | None = None
+    auto_split: bool = False
+    # Key-based splitting: split_by_key.py splits masters into one sheet per
+    # value of this attribute (e.g. SPOOL-IDENTIFIER). When set, it is the
+    # job's preferred split and the pre-render check runs against it instead
+    # of the distance grouping.
+    split_key: str | None = None
+    # Drawings are schematic by default: pipe runs are compressed/stretched
+    # into a readable range and the sheet is stamped NOT TO SCALE. Rendering
+    # only -- cut lengths, BOM and dimension text always stay true.
+    not_to_scale: bool = True
 
     def render_options(self, **overrides) -> RenderOptions:
         options = RenderOptions(
@@ -69,6 +116,7 @@ class ProjectConfig:
             properties=dict(self.properties),
             detect_ffw=self.detect_ffw,
             balloon_spread=self.balloon_spread,
+            not_to_scale=self.not_to_scale,
         )
         # Standing notes/properties are additive: a per-render --note or
         # --property must never silently drop the job's standing entries.
@@ -130,6 +178,17 @@ def save_config(root: str | Path, config: ProjectConfig) -> Path:
     path = Path(root) / PROJECT_FILE
     path.write_text(json.dumps(asdict(config), indent=2), encoding="utf-8")
     return path
+
+
+def resolve_src_dir(root: str | Path, config: ProjectConfig | None = None) -> Path | None:
+    """The CAD-managed export folder this project mirrors, if configured."""
+    config = config if config is not None else load_config(root)
+    if not config.src_dir:
+        return None
+    src = Path(config.src_dir)
+    if not src.is_absolute():
+        src = Path(root) / src
+    return src
 
 
 def log_to_wiki(root: str | Path, message: str) -> None:

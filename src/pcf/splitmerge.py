@@ -12,13 +12,18 @@ merging non-adjacent piping is allowed but warned about.
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 from . import geometry
-from .model import AttrLine, Component, PcfDocument, Pipeline, Point
+from .model import POINT_KEYS, AttrLine, Component, PcfDocument, Pipeline, Point
 from .parser import parse_document, write_document
 
 Vec3 = tuple[float, float, float]
+
+# Pseudo-key accepted by split_by_key/survey: group by the owning
+# PIPELINE-REFERENCE block rather than a per-component attribute.
+PIPELINE_KEY = "PIPELINE-REFERENCE"
 
 
 class SplitError(ValueError):
@@ -33,6 +38,9 @@ class MergeError(ValueError):
 class SplitResult:
     parts: list[PcfDocument]
     notes: list[str] = field(default_factory=list)
+    # For key-based splits: the grouping value behind each part, aligned
+    # with ``parts`` (None for geometric splits, which have no labels).
+    labels: list[str] | None = None
 
 
 @dataclass
@@ -219,6 +227,15 @@ def split_document(
     # Deterministic part order: by lowest component index in each group.
     groups.sort(key=min)
 
+    return SplitResult(parts=_build_parts(work, groups, owner), notes=notes)
+
+
+def _build_parts(
+    work: PcfDocument,
+    groups: list[set[int]],
+    owner: list[tuple[int, int]],
+) -> list[PcfDocument]:
+    """One new document per component group (header/materials shared)."""
     parts: list[PcfDocument] = []
     for group in groups:
         part = PcfDocument(
@@ -246,8 +263,250 @@ def split_document(
             part.pipelines.append(new_pipeline)
         part.materials_lines = list(work.materials_lines)
         parts.append(part)
+    return parts
 
-    return SplitResult(parts=parts, notes=notes)
+
+def default_split_distance(units_coords: str) -> float:
+    """The stock sheet-separation distance: 1 inch, or 25 mm for metric files,
+    expressed in the file's native coordinate units."""
+    from .units import coord_to_inch_factor, coord_to_mm_factor
+
+    if coord_to_inch_factor(units_coords) == 1.0:
+        return 1.0
+    return round(25.0 / coord_to_mm_factor(units_coords), 9)
+
+
+def split_by_distance(
+    doc: PcfDocument,
+    distance: float | None = None,
+) -> SplitResult:
+    """Group components whose geometry lies within ``distance`` of each other
+    (native units); each group becomes its own document ("sheet").
+
+    Deterministic: same file + same distance -> same grouping and order.
+    One group means no split is needed (the single part is still returned so
+    callers can preview either way).
+    """
+    work = _copy_document(doc)
+    if distance is None:
+        distance = default_split_distance(work.units_coords)
+    if distance <= 0:
+        raise SplitError(f"split distance must be positive, got {distance}")
+
+    comps: list[Component] = []
+    owner: list[tuple[int, int]] = []
+    for p_idx, pipeline in enumerate(work.pipelines):
+        for c_idx, comp in enumerate(pipeline.components):
+            if comp.is_connection_record:
+                continue
+            comps.append(comp)
+            owner.append((p_idx, c_idx))
+    if not comps:
+        raise SplitError("document contains no components")
+
+    graph = geometry.ConnectivityGraph(comps, distance)
+    groups = graph.connected_sets()
+    groups.sort(key=min)
+    notes = [
+        f"{len(groups)} group(s) at separation distance "
+        f"{distance:g} {work.units_coords}"
+    ]
+    return SplitResult(parts=_build_parts(work, groups, owner), notes=notes)
+
+
+@dataclass
+class KeySurvey:
+    """Census of one scalar attribute across a document's real components."""
+
+    key: str
+    present: int            # components carrying a non-empty value
+    total: int              # real components in the document
+    distinct: int           # distinct values
+    values: dict[str, int]  # value -> component count
+    # Fraction of value-groups that are a single connected island (1.0 =
+    # every value maps to one contiguous piece of piping -- the signature
+    # of a true spool/line grouping). None when not computed.
+    cohesion: float | None = None
+
+    @property
+    def coverage(self) -> float:
+        return self.present / self.total if self.total else 0.0
+
+    @property
+    def is_candidate(self) -> bool:
+        """Usable as a split key: on every component, groups, not unique."""
+        return self.present == self.total and 1 < self.distinct < self.total
+
+
+def _collect_key_values(doc: PcfDocument) -> dict[str, dict[int, str]]:
+    """Map attribute key -> {component index -> value} in one text pass."""
+    comps = doc.real_components()
+    assign: dict[str, dict[int, str]] = {}
+    for i, comp in enumerate(comps):
+        seen_here: set[str] = set()
+        for attr in comp.attributes:
+            k = attr.key
+            if not k or k in POINT_KEYS or k.startswith("PORT-POINT"):
+                continue
+            if k in seen_here:
+                continue  # count a repeated key once per component
+            value = attr.value.strip()
+            if not value:
+                continue  # flag attributes (FABRICATION-ITEM...) group nothing
+            seen_here.add(k)
+            assign.setdefault(k, {})[i] = value
+    # Pseudo-key: the owning PIPELINE-REFERENCE block always covers 100%.
+    by_pipeline: dict[int, str] = {}
+    idx = 0
+    for pipeline in doc.pipelines:
+        for _comp in pipeline.real_components():
+            by_pipeline[idx] = pipeline.reference or "(unnamed)"
+            idx += 1
+    assign[PIPELINE_KEY] = by_pipeline
+    return assign
+
+
+def _cohesion(graph: geometry.ConnectivityGraph, mapping: dict[int, str]) -> float:
+    """Fraction of value-groups forming a single connected island."""
+    groups: dict[str, set[int]] = defaultdict(set)
+    for i, value in mapping.items():
+        groups[value].add(i)
+    coherent = 0
+    for members in groups.values():
+        start = min(members)
+        seen = {start}
+        frontier = [start]
+        while frontier:
+            cur = frontier.pop()
+            for nxt in graph.neighbours(cur):
+                if nxt in members and nxt not in seen:
+                    seen.add(nxt)
+                    frontier.append(nxt)
+        if seen == members:
+            coherent += 1
+    return coherent / len(groups)
+
+
+def survey_split_keys(
+    doc: PcfDocument, *, with_cohesion: bool = True
+) -> list[KeySurvey]:
+    """Census every scalar attribute as a potential split key.
+
+    The census itself is a pure text pass (milliseconds even on large
+    files). With ``with_cohesion`` one connectivity graph is built and each
+    candidate key's value-groups are scored for spatial coherence, which is
+    what separates real grouping keys (SPOOL-IDENTIFIER, line number) from
+    keys that merely repeat (ITEM-CODE, PIPING-SPEC). Candidates sort
+    first, best cohesion / fewest sheets on top.
+    """
+    comps = doc.real_components()
+    if not comps:
+        return []
+    total = len(comps)
+    graph: geometry.ConnectivityGraph | None = None
+    surveys: list[KeySurvey] = []
+    for key, mapping in _collect_key_values(doc).items():
+        counter = Counter(mapping.values())
+        survey = KeySurvey(key=key, present=len(mapping), total=total,
+                           distinct=len(counter), values=dict(counter))
+        if with_cohesion and survey.is_candidate:
+            if graph is None:
+                graph = geometry.ConnectivityGraph(
+                    comps, geometry.model_tolerance(doc))
+            survey.cohesion = _cohesion(graph, mapping)
+        surveys.append(survey)
+    # On a tie, a real component attribute beats the PIPELINE-REFERENCE
+    # pseudo-key: it is the export's own grouping, not a structural echo.
+    surveys.sort(key=lambda s: (
+        not s.is_candidate, -(s.cohesion if s.cohesion is not None else -1.0),
+        s.distinct, s.key == PIPELINE_KEY, s.key,
+    ))
+    return surveys
+
+
+def split_by_key(
+    doc: PcfDocument,
+    key: str,
+    *,
+    tolerance: float | None = None,
+) -> SplitResult:
+    """Split into one document per distinct value of a grouping attribute.
+
+    ``key`` is a per-component scalar attribute (SPOOL-IDENTIFIER, a line
+    number field...) or the pseudo-key PIPELINE-REFERENCE (group by owning
+    pipeline block). Components without a value inherit the value of their
+    nearest connected labelled neighbour, so welds and gap couplings that
+    lack the attribute travel with their spool. Deterministic: same file +
+    same key -> same parts in the same order (file order of first use).
+    """
+    work = _copy_document(doc)
+    key_u = key.strip().upper()
+
+    comps: list[Component] = []
+    owner: list[tuple[int, int]] = []
+    for p_idx, pipeline in enumerate(work.pipelines):
+        for c_idx, comp in enumerate(pipeline.components):
+            if comp.is_connection_record:
+                continue
+            comps.append(comp)
+            owner.append((p_idx, c_idx))
+    if not comps:
+        raise SplitError("document contains no components")
+
+    values: list[str | None] = []
+    for i, comp in enumerate(comps):
+        if key_u in (PIPELINE_KEY, "PIPELINE"):
+            raw = work.pipelines[owner[i][0]].reference
+        else:
+            raw = comp.get(key_u)
+        raw = raw.strip() if raw else ""
+        values.append(raw or None)
+
+    if not any(v is not None for v in values):
+        raise SplitError(f"no component carries a {key_u} value")
+
+    notes: list[str] = []
+    pending = {i for i, v in enumerate(values) if v is None}
+    if pending:
+        tol = tolerance if tolerance is not None else geometry.model_tolerance(work)
+        graph = geometry.ConnectivityGraph(comps, tol)
+        # Flood values outward from labelled components; the lowest-index
+        # labelled neighbour wins, so the result is deterministic.
+        changed = True
+        while pending and changed:
+            changed = False
+            for i in sorted(pending):
+                labelled = sorted(
+                    n for n in graph.neighbours(i) if values[n] is not None)
+                if labelled:
+                    values[i] = values[labelled[0]]
+                    pending.discard(i)
+                    changed = True
+        for i in sorted(pending):
+            # Disconnected unlabelled island: nearest labelled component.
+            nearest = min(
+                (j for j, v in enumerate(values) if v is not None),
+                key=lambda j: _group_distance(comps, {i}, {j}),
+            )
+            values[i] = values[nearest]
+        unlabelled = sum(1 for v in values if v is None)
+        assert unlabelled == 0
+        notes.append(
+            f"components without {key_u} were attached to their nearest "
+            "labelled neighbour"
+        )
+
+    groups_map: dict[str, set[int]] = {}
+    for i, value in enumerate(values):
+        groups_map.setdefault(value, set()).add(i)  # type: ignore[arg-type]
+    groups = sorted(groups_map.values(), key=min)
+    labels = [values[min(g)] for g in groups]
+    notes.append(f"{len(groups)} group(s) by {key_u}")
+    return SplitResult(
+        parts=_build_parts(work, groups, owner),
+        notes=notes,
+        labels=labels,  # type: ignore[arg-type]
+    )
 
 
 def _joint_axis(comps: list[Component], at_cut: list[int], cut: Vec3) -> Vec3:

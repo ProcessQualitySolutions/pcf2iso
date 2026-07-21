@@ -86,8 +86,8 @@ def write_welds_csv(result, path: Path) -> Path:
     fields = [
         "weld_number", "label", "joint", "nps", "x_mm", "y_mm",
         "page_width_mm", "page_height_mm",
-        "world_x", "world_y", "world_z", "pipeline", "description", "neighbors",
-        "map_item_id",
+        "world_x", "world_y", "world_z", "pipeline", "description", "uci",
+        "neighbors", "map_item_id",
     ]
     with open(path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
@@ -98,8 +98,8 @@ def write_welds_csv(result, path: Path) -> Path:
                 weld.x_mm, weld.y_mm,
                 result.page_width_mm, result.page_height_mm,
                 weld.world_x, weld.world_y, weld.world_z,
-                weld.pipeline, weld.description or "", weld.neighbors,
-                "",
+                weld.pipeline, weld.description or "", weld.uci,
+                weld.neighbors, "",
             ])
     return path
 
@@ -135,7 +135,7 @@ def write_bom_csv(result, doc, path: Path) -> Path:
     from pcf import format_feet_inches
 
     fields = ["item", "description", "nps", "class", "qty", "length_text",
-              "length_in", "weight"]
+              "length_in", "weight", "ucis"]
     with open(path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(fields)
@@ -145,6 +145,7 @@ def write_bom_csv(result, doc, path: Path) -> Path:
             writer.writerow([
                 line.item, line.description, line.nps, line.cls, line.qty,
                 length_text, round(line.length_in, 3), round(line.weight, 3),
+                line.ucis,
             ])
     return path
 
