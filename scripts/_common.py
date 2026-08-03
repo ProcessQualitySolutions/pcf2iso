@@ -4,6 +4,11 @@ Every script bootstraps the bundled library from src/ (no install needed)
 and funnels artifact generation through render_artifacts() so a PCF is
 never written without its derived drawing, weld CSV, and dims sidecar
 staying in sync.
+
+The workspace guard (workspace_guard / print_workspace_guard) lives here
+too: every script that touches a workspace scans it for stray archives and
+prints what the deliverable actually is, so "zips are transport, never a
+deliverable" is a mechanical check and not just a rule in the spec.
 """
 
 from __future__ import annotations
@@ -15,14 +20,65 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from pcf import (  # noqa: E402
+    ZIP_RULE,
     PcfDocument,
     RenderOptions,
     drawings_dir_for,
     find_project_root,
+    find_stray_archives,
     load,
     load_config,
     log_to_wiki,
+    resolve_src_dir,
 )
+
+UNPACK_SCRIPT = Path(__file__).resolve().parent / "unpack_workspace.py"
+
+
+def workspace_guard(root: Path | None, src_dir: Path | None = None) -> list[Path]:
+    """Stray archives in the workspace tree and its CAD src folder.
+
+    Called by every script that finishes a job. Finding nothing is the
+    normal case and costs one directory walk; finding something means a
+    zip was handed over (or left behind) instead of the folder tree.
+    """
+    if root is None:
+        return []
+    if src_dir is None:
+        try:
+            src_dir = resolve_src_dir(root)
+        except Exception:
+            src_dir = None
+    return find_stray_archives(root, src_dir)
+
+
+def print_workspace_guard(root: Path | None, src_dir: Path | None = None,
+                          deliverable: bool = True,
+                          strays: list[Path] | None = None) -> list[Path]:
+    """workspace_guard(), printed: a loud defect banner per stray archive
+    plus the reminder of what the deliverable is. Returns the strays.
+
+    Pass `strays` when the caller has already scanned, so a big CAD folder
+    is walked once per run rather than once per report.
+    """
+    if strays is None:
+        strays = workspace_guard(root, src_dir)
+    if strays:
+        bar = "!" * 68
+        print(bar)
+        print(f"!! ARCHIVE FOUND -- {ZIP_RULE}.")
+        for path in strays:
+            print(f"!!   {path}")
+        print(f'!! Unpack:  python "{UNPACK_SCRIPT}" "{strays[0]}" --delete-zip')
+        print("!! Then hand the user the folder path below -- never the archive.")
+        print(bar)
+    if deliverable and root is not None:
+        # Absolute: this line is meant to be handed to the user verbatim,
+        # and "deliverable: smoke" is not a path anyone can open.
+        print(f"deliverable: {Path(root).resolve()}")
+        print("  (this folder tree, written in place -- do not zip it, do not "
+              "offer a zip; give the user this path)")
+    return strays
 
 
 def parse_properties(pairs: list[str] | None) -> dict[str, str] | None:
@@ -87,7 +143,7 @@ def write_welds_csv(result, path: Path) -> Path:
         "weld_number", "label", "joint", "nps", "x_mm", "y_mm",
         "page_width_mm", "page_height_mm",
         "world_x", "world_y", "world_z", "pipeline", "description", "uci",
-        "neighbors", "map_item_id",
+        "neighbors", "spool", "notes", "map_item_id",
     ]
     with open(path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
@@ -99,7 +155,7 @@ def write_welds_csv(result, path: Path) -> Path:
                 result.page_width_mm, result.page_height_mm,
                 weld.world_x, weld.world_y, weld.world_z,
                 weld.pipeline, weld.description or "", weld.uci,
-                weld.neighbors, "",
+                weld.neighbors, weld.spool, weld.notes, "",
             ])
     return path
 
@@ -190,6 +246,13 @@ def render_artifacts(
     pdf_path = target_dir / (pcf_path.stem + ".pdf")
 
     options = resolve_render_options(pcf_path, cli_overrides)
+    if not options.drawing_no:
+        # The sheet's own name, which is what the continuation callouts on
+        # its neighbours print. Without this a split sheet went out with an
+        # empty DRAWING NO. -- the parts are rendered from memory, so there
+        # is no source_path for the title block to fall back on -- and a
+        # "CONT ON <sheet>" callout had nothing on the sheet to match.
+        options.drawing_no = pcf_path.stem
     dims_file = sidecar_path(pdf_path)
     if dims_file.is_file():
         options.dims_sidecar = str(dims_file)

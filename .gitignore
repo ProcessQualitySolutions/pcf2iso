@@ -12,3 +12,9 @@ drawings/
 *_welds.csv
 *.dims.json
 tmp_references/
+
+# Drawing-review loop -- internal dev tooling, never committed, never packaged
+sync_render_review.bat
+_render_review/
+_render_review_patch_skill.md
+.claude/commands/work_on_render_review_issues.md

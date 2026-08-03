@@ -20,6 +20,7 @@ an archive/ subfolder rather than being removed.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from dataclasses import asdict, dataclass, field
@@ -44,6 +45,65 @@ DEFAULT_WORKSPACE_NAME = "pcf2isometric"
 # source audit.
 SHEET_RE = re.compile(r"_SHT_(\d+)$", re.IGNORECASE)
 KEY_SHEET_RE = re.compile(r"_SPL_.+$", re.IGNORECASE)
+
+# Zips are transport, never a deliverable. An archive found inside a
+# workspace or a CAD export folder is always a defect: either outputs were
+# zipped up "for convenience" instead of being left on disk as the folder
+# tree, or a transport zip was delivered and never unpacked. Both hide the
+# real deliverable and break the source audit, so every entry point that
+# touches a workspace scans for these and says so loudly.
+ARCHIVE_SUFFIXES = (
+    ".zip", ".7z", ".rar", ".tar", ".tgz", ".tbz2", ".txz",
+    ".tar.gz", ".tar.bz2", ".tar.xz",
+)
+ZIP_RULE = ("zips are transport, never a deliverable -- hand over the "
+            "workspace folder tree, never an archive of it")
+# Directories with no bearing on the deliverable; walking them is wasted
+# work on a large CAD folder.
+_WALK_SKIP = {".git", "__pycache__", ".venv", "venv", "node_modules",
+              ".pytest_cache", ".ruff_cache"}
+
+
+def is_archive(path: str | Path) -> bool:
+    """True for any file whose name ends in an archive extension."""
+    name = Path(path).name.lower()
+    return any(name.endswith(suffix) for suffix in ARCHIVE_SUFFIXES)
+
+
+def find_stray_archives(*roots: str | Path | None) -> list[Path]:
+    """Every archive file sitting anywhere in the given trees.
+
+    Pass the workspace root and (when configured) the CAD src folder. A
+    non-empty result is a defect to report, not a condition to work
+    around: unpack it with unpack_workspace.py, delete the archive, and
+    deliver the tree.
+    """
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for root in roots:
+        if root is None:
+            continue
+        root = Path(root)
+        if not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in _WALK_SKIP]
+            for name in sorted(filenames):
+                if not is_archive(name):
+                    continue
+                path = Path(dirpath) / name
+                resolved = path.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    found.append(path)
+    return sorted(found)
+
+
+def stray_archive_problem(path: str | Path) -> str:
+    """The one-line defect report for a stray archive."""
+    return (f"archive in the workspace/CAD tree ({ZIP_RULE}): {path} -- "
+            f"unpack it (unpack_workspace.py \"{path}\" --delete-zip) or "
+            f"delete it, then deliver the folder tree")
 
 
 def is_sheet_pcf(path: str | Path) -> bool:
@@ -97,10 +157,32 @@ class ProjectConfig:
     # job's preferred split and the pre-render check runs against it instead
     # of the distance grouping.
     split_key: str | None = None
+    # The job's split policy, chosen from process_pcf.py's four options:
+    # "none" (full-file render), "key" (one sheet per split_key value),
+    # "distance" (geometric sheets), or "hybrid" (distance sheets with spool
+    # labels and Field Weld declarations between spools). None = not chosen
+    # yet; a legacy split_key alone implies "key".
+    split_mode: str | None = None
+    # Hybrid mode's labelling attribute (usually SPOOL-IDENTIFIER): spools
+    # are labelled on each sheet and inter-spool welds become field welds.
+    spool_key: str | None = None
+    # Soft target for components per drawing, used only to rank the split
+    # options presented to the user; any option can still be chosen.
+    target_min_components: int = 10
+    target_max_components: int = 20
     # Drawings are schematic by default: pipe runs are compressed/stretched
     # into a readable range and the sheet is stamped NOT TO SCALE. Rendering
     # only -- cut lengths, BOM and dimension text always stay true.
     not_to_scale: bool = True
+    # Degrees of visual skew given to piping that is flat to the ground but
+    # runs on a 45/135/225/315-degree bearing, which a true isometric would
+    # draw as a vertical line on top of the risers. Set 0 for a strict
+    # isometric. Rendering only.
+    skew_deg: float = RenderOptions().skew_deg
+    # Page length (mm) of the bar drawn across a flange's gasket face.
+    # Defaults to twice the standard dimension offset; raise it if a shop
+    # wants flanges to shout louder on a busy sheet.
+    flange_bar_mm: float = RenderOptions().flange_bar_mm
 
     def render_options(self, **overrides) -> RenderOptions:
         options = RenderOptions(
@@ -117,6 +199,9 @@ class ProjectConfig:
             detect_ffw=self.detect_ffw,
             balloon_spread=self.balloon_spread,
             not_to_scale=self.not_to_scale,
+            skew_deg=self.skew_deg,
+            flange_bar_mm=self.flange_bar_mm,
+            spool_key=self.spool_key if self.split_mode == "hybrid" else None,
         )
         # Standing notes/properties are additive: a per-render --note or
         # --property must never silently drop the job's standing entries.

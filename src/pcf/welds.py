@@ -54,6 +54,17 @@ class Weld:
     description: str | None
     uci: str | None
     neighbors: list[str] = field(default_factory=list)
+    # Geometry the renderer needs to draw a socket weld the right way round.
+    # `insert_toward` is a point on the side the pipe/nipple/swage enters
+    # from -- a socket weld symbol is a bracket that opens towards the
+    # inserted member. None when no neighbour is pipe-like, or for a set-on
+    # branch, in which case the symbol falls back to a plain dot.
+    insert_toward: tuple[float, float, float] | None = None
+    # Populated only when derive_welds is given a spool_key: the weld's spool
+    # ("SP-1"), or both spools for an inter-spool joint ("SP-1 / SP-2"), in
+    # which case notes carries the "Field Weld" declaration.
+    spool: str = ""
+    notes: str = ""
 
     @property
     def xyz(self) -> tuple[float, float, float]:
@@ -94,7 +105,73 @@ def _neighbor_names(
     return names[:2]
 
 
-def derive_welds(doc: PcfDocument, *, detect_ffw: bool = False) -> list[Weld]:
+def _insert_toward(
+    doc_components: list[Component],
+    graph: geometry.ConnectivityGraph,
+    idx: int,
+    comp: Component,
+) -> tuple[float, float, float] | None:
+    """Which end of this joint the pipe/nipple/swage enters from.
+
+    A socket weld is drawn as a bracket opening towards the inserted member,
+    so the symbol is only right if we know which side that is. We look for a
+    neighbouring PIPE and return whichever of this component's two ends is
+    nearest to it. Returns None when neither side is pipe -- a fitting welded
+    straight to a fitting has no inserted member to point at.
+    """
+    eps = comp.end_points
+    if len(eps) < 2:
+        return None
+    pipe_pts: list[tuple[float, float, float]] = []
+    for other_idx in graph.neighbours(idx):
+        other = doc_components[other_idx]
+        if classify(other.type) != "PIPE":
+            continue
+        pipe_pts.extend(p.xyz for p in other.connection_points())
+    if not pipe_pts:
+        return None
+    a, b = eps[0].xyz, eps[-1].xyz
+    da = min(geometry.dist(a, p) for p in pipe_pts)
+    db = min(geometry.dist(b, p) for p in pipe_pts)
+    if abs(da - db) < 1e-9:
+        return None
+    return a if da < db else b
+
+
+def component_spools(
+    doc: PcfDocument,
+    spool_key: str,
+    *,
+    graph: geometry.ConnectivityGraph | None = None,
+) -> list[str | None]:
+    """Per-real-component spool value, flooded so unlabelled components
+    (bare welds, gap couplings) take their nearest labelled neighbour's.
+
+    ``spool_key`` is a grouping attribute (SPOOL-IDENTIFIER, a line number)
+    or the PIPELINE-REFERENCE pseudo-key. A document with no values at all
+    yields all None -- callers degrade gracefully rather than fail.
+    """
+    key_u = spool_key.strip().upper()
+    comps: list[Component] = []
+    values: list[str | None] = []
+    for pipeline in doc.pipelines:
+        for comp in pipeline.real_components():
+            comps.append(comp)
+            if key_u in ("PIPELINE-REFERENCE", "PIPELINE"):
+                raw = pipeline.reference
+            else:
+                raw = comp.get(key_u)
+            raw = raw.strip() if raw else ""
+            values.append(raw or None)
+    if not any(v is not None for v in values):
+        return values
+    return geometry.flood_values(
+        comps, values, geometry.model_tolerance(doc), graph=graph)
+
+
+def derive_welds(
+    doc: PcfDocument, *, detect_ffw: bool = False, spool_key: str | None = None
+) -> list[Weld]:
     inch_factor = coord_to_inch_factor(doc.units_coords)
     tolerance = geometry.model_tolerance(doc)
 
@@ -136,6 +213,7 @@ def derive_welds(doc: PcfDocument, *, detect_ffw: bool = False) -> list[Weld]:
                 gap=gap if gap and gap > 1e-9 else None,
                 pipeline=pipeline_of[idx], description=comp.description, uci=comp.uci,
                 neighbors=_neighbor_names(comps, graph, idx),
+                insert_toward=_insert_toward(comps, graph, idx, comp),
             )))
             continue
 
@@ -157,6 +235,7 @@ def derive_welds(doc: PcfDocument, *, detect_ffw: bool = False) -> list[Weld]:
                 gap=gap if gap > 1e-9 else None,
                 pipeline=pipeline_of[idx], description=comp.description, uci=comp.uci,
                 neighbors=_neighbor_names(comps, graph, idx),
+                insert_toward=_insert_toward(comps, graph, idx, comp),
             )))
             continue
 
@@ -208,4 +287,22 @@ def derive_welds(doc: PcfDocument, *, detect_ffw: bool = False) -> list[Weld]:
 
     raw.sort(key=lambda item: item[0])
     welds = [Weld(number=n, **kw) for n, (_, kw) in enumerate(raw, start=1)]
+
+    if spool_key:
+        spool_of = component_spools(doc, spool_key, graph=graph)
+        for weld, (sort_key, _kw) in zip(welds, raw):
+            idx = sort_key[0]
+            # The spools this joint touches: the weld record's own flooded
+            # value plus every neighbour's. Two distinct spools meeting at
+            # one joint is the definition of a field weld between spools.
+            touching = {spool_of[idx]}
+            touching.update(spool_of[n] for n in graph.neighbours(idx))
+            touching.discard(None)
+            if len(touching) > 1:
+                weld.spool = " / ".join(sorted(touching))
+                weld.notes = "Field Weld"
+                if weld.label != "FFW":
+                    weld.label = "FW"
+            else:
+                weld.spool = next(iter(touching), "") or ""
     return welds

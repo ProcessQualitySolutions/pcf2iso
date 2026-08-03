@@ -37,7 +37,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from _common import parse_properties  # also bootstraps src/
+from _common import parse_properties, print_workspace_guard  # also bootstraps src/
 
 from pcf import (  # noqa: E402
     DEFAULT_WORKSPACE_NAME,
@@ -118,6 +118,11 @@ def main(argv=None) -> int:
     else:
         print("  put original PCFs in source/ and never edit them there;")
     print("  tools write modified PCFs to working/ and artifacts to drawings/")
+    # State the deliverable at the moment the workspace is created: this
+    # tree IS the output. Anything that later hands over an archive of it
+    # instead has gone wrong, and the guard below catches a src folder
+    # that already has one sitting in it.
+    print_workspace_guard(root, src_dir)
     return 0
 
 

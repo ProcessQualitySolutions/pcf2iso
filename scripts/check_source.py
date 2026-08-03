@@ -17,6 +17,12 @@ sizes match. Split sheets (<stem>_SHT_N.pcf) are DERIVED files and are
 always excluded from the audit on both sides; finding one in source/ or the
 src folder is reported as a problem.
 
+The audit also sweeps both trees for archives (.zip, .7z, .tar.gz, ...).
+Zips are transport, never a deliverable, so one found in the workspace or
+the CAD folder is a problem too: unpack it with unpack_workspace.py and
+delete it. Running this at the start of every session is what makes that
+check routine.
+
 --pull copies new and changed files into source/ (archiving what they
 replace -- nothing is ever deleted) and logs the wiki. After a pull,
 re-render the affected drawings and reconcile welds (reconcile_welds.py).
@@ -38,7 +44,7 @@ import json
 import shutil
 from pathlib import Path
 
-import _common  # noqa: F401  (bootstraps src/)
+from _common import print_workspace_guard, workspace_guard  # bootstraps src/
 
 from pcf import (  # noqa: E402
     SOURCE_DIR,
@@ -49,6 +55,7 @@ from pcf import (  # noqa: E402
     log_to_wiki,
     resolve_src_dir,
     save_config,
+    stray_archive_problem,
 )
 
 
@@ -140,6 +147,12 @@ def main(argv=None) -> int:
             continue
         snapshot[path.name] = path
 
+    # Zips are transport, never a deliverable: an archive in either tree is
+    # as much a defect as a derived sheet in source/, and it belongs in the
+    # same problems list so --json's in_sync goes false.
+    strays = workspace_guard(root, src)
+    problems.extend(stray_archive_problem(path) for path in strays)
+
     new = sorted(set(src_files) - set(snapshot))
     missing = sorted(set(snapshot) - set(src_files))
     changed: list[str] = []
@@ -175,6 +188,8 @@ def main(argv=None) -> int:
             "unchanged_count": len(unchanged),
             "pulled": pulled,
             "problems": problems,
+            "stray_archives": [str(p) for p in strays],
+            "deliverable": str(root),
             "in_sync": not (new or changed or missing or problems),
         }, indent=2))
     else:
@@ -196,6 +211,9 @@ def main(argv=None) -> int:
             print("run with --pull to copy new/changed files into source/")
         elif not missing and not problems:
             print("source/ is in sync with the src folder")
+        # Already scanned above; re-printing the banner here is what makes
+        # a stray archive impossible to miss in the session-start audit.
+        print_workspace_guard(root, src, deliverable=False, strays=strays)
 
     return 0
 

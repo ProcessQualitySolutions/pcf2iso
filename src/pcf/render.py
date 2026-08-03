@@ -4,12 +4,19 @@ Projection: true isometric. After the plan is oriented (north axis + view
 quadrant), East contributes (+cos30, +sin30), North (+cos30, -sin30), and
 Up (0, -1) in page space (y grows downward, matching PDF coordinates), so
 elevation always draws straight up and both plan axes draw at 30 degrees.
+A sheet carrying piping that is flat to the ground on a 45/135/225/315
+bearing gets one departure from that: such a run projects dead vertical,
+the way a riser reads, so a plan shear tilts it ~10 degrees off vertical
+(RenderOptions.skew_deg). Risers stay vertical; see set_skew().
 
 Symbols are dispatched per component class using the conventions proven in
 the wmdb renderers: pipes are single lines, elbows turn at their
-centre-point corner, valves are bow-ties with subtype decorations, flanges
-are perpendicular bars, reducers are trapezoids (eccentric ones keep their
-FLAT-DIRECTION side flat), olets branch off the header centreline.
+centre-point corner, valves are bow-ties with subtype decorations, reducers
+are trapezoids (eccentric ones keep their FLAT-DIRECTION side flat), olets
+branch off the header centreline. Flanges draw one long bar at the gasket
+face -- the flanged end, not the welded one -- skewed onto an isometric
+plane like the dimension callouts and about twice a dimension offset long,
+so a flanged connection is unmistakable on a full sheet.
 
 Welds are drawn as small filled dots only -- their numbered balloons live
 in the weld-tracking system as a separate overlay layer, not on the sheet.
@@ -17,16 +24,31 @@ Every weld's page x/y (mm, top-left origin) is still captured during the
 same layout pass that draws the dot, so the weld-map upload keeps working;
 positions are never re-measured from the PDF.
 
-Component callouts: non-pipe items get a square item-number box with a
-leader; pipe pieces are labelled in place with their cut-list name (e.g.
-"2A") and no leader. If the BOM or cut-list table overflows the sheet a
-loud "SPLIT SHEET" warning is drawn and reported.
+Component callouts are one style for everything the shop has to identify:
+a square box carrying the item number (materials) or the cut-list name
+(pipe pieces), standing off the centreline with a leader to the component.
+If the BOM or cut-list table overflows the sheet a loud "SPLIT SHEET"
+warning is drawn and reported.
 
-Dimensional callouts have isometric skew: leader bars and dimension lines
-run along projected world axes so every dimension lies on an isometric
-plane. Point pairs that are not axis-aligned are decomposed into a dashed
-offset rectangle (one plane) or cuboid (three axes) whose legs are
-dimensioned individually on the least-colliding side.
+Continuation callouts mark every point where the piping leaves the sheet:
+an arrow along the run plus a block naming the **next rendered drawing**
+and the hand-off point's plant coordinates. The drawing name is resolved
+across the set of sheets being rendered together (see continuations.py) --
+never taken from the file's own spool/pipeline reference, which names the
+neighbouring piping rather than the neighbouring sheet.
+
+Dimensional callouts have isometric skew: leader bars, dimension lines and
+the *text itself* run along projected world axes, so the whole callout --
+glyphs included -- lies on the isometric plane its goalposts define. Point
+pairs that are not axis-aligned are decomposed into a dashed offset
+rectangle (one plane) or cuboid (three axes) whose legs are dimensioned
+individually on the least-colliding side. Whether a leg counts is decided
+in page millimetres rather than as a fraction of the model, so a small roll
+in a long line still gets its box. Three standard text placements are used
+according to how much room the dimension has: text breaking the dimension
+line, text leadered off a full-length line, or -- when the span is too
+short even for the arrows -- arrows outside the goalposts with leadered
+text. See _plan_dim_geometry().
 """
 
 from __future__ import annotations
@@ -38,13 +60,16 @@ from itertools import permutations
 from pathlib import Path
 
 from . import geometry
+from .continuations import Continuation
 from .cutlist import CutPiece, build_cutlist
-from .dims import (_MIN_DIM_FRACTION, Dimension, infer_dimensions,
-                   load_sidecar, merge_with_sidecar)
-from .model import Component, PcfDocument
-from .skeys import classify, is_slip_on_flange, valve_subtype
+from .dims import (DEFAULT_OFFSET_MM, Dimension, flange_face,
+                   infer_dimensions, load_sidecar, merge_with_sidecar)
+from .model import Component, PcfDocument, Point
+from .skeys import (classify, is_annotation_symbol, is_slip_on_flange,
+                    is_weld_coupling, looks_like_flange, valve_subtype)
 from .units import bore_to_nps, coord_to_inch_factor, format_feet_inches, format_nps
-from .welds import Weld, derive_welds
+from .welds import (GAP_COUPLING_MAX_INCHES, Weld, component_spools,
+                    derive_welds)
 
 Vec2 = tuple[float, float]
 Vec3 = tuple[float, float, float]
@@ -83,6 +108,10 @@ class RenderOptions:
     # "MATERIAL": "A106-B"}. Insertion order is print order.
     properties: dict[str, str] = field(default_factory=dict)
     show_dimensions: bool = True
+    # Page length (mm) of the bar drawn across the gasket face of a flange.
+    # Twice the standard dimension offset by default, which is what makes a
+    # flanged connection read at a glance on a full sheet.
+    flange_bar_mm: float = 2 * DEFAULT_OFFSET_MM
     show_bom: bool = True
     show_cut_table: bool = True
     detect_ffw: bool = False
@@ -92,6 +121,12 @@ class RenderOptions:
     # Controls the leadered material (item-number) callouts; weld dots and
     # in-place pipe labels are fixed to geometry and never move.
     balloon_spread: float = 1.0
+    # Balloon every instance of a material item, not just the first one on the
+    # sheet. A fabrication isometric has to let a fitter identify each fitting
+    # in front of them, so six elbows off one BOM row need six item-number
+    # boxes. Set False for the older one-balloon-per-BOM-row behaviour, which
+    # gives a much quieter page at the cost of leaving fittings unidentified.
+    balloon_every_instance: bool = True
     # Schematic (not-to-scale) drawing: pipe/nipple runs are compressed or
     # stretched so every visible span lands between nts_min_mm and nts_max_mm
     # on the page, and the sheet is stamped NOT TO SCALE. This warps ONLY the
@@ -100,6 +135,26 @@ class RenderOptions:
     not_to_scale: bool = True
     nts_min_mm: float = 8.0
     nts_max_mm: float = 70.0
+    # Visual skew (degrees) applied to piping that is flat to the ground but
+    # runs on a 45/135/225/315-degree bearing: in a true isometric such a run
+    # draws as a dead vertical line, on top of how risers and downcomers
+    # read. The skew tilts it off vertical so the two cannot be confused. It
+    # is applied only to sheets that contain such a run, and like the
+    # not-to-scale warp it changes the picture only. 0 disables it.
+    skew_deg: float = 10.0
+    # Hybrid (distance-split) mode: the grouping attribute whose values are
+    # the spools on this sheet (e.g. SPOOL-IDENTIFIER). When set, each spool
+    # region is labelled on the drawing and every weld joining two different
+    # spools is declared a field weld: "F.W." tag at the dot, label FW, and
+    # "Field Weld" in the welds CSV notes column.
+    spool_key: str | None = None
+    # Where the piping leaves this sheet, and for which drawing. Resolved by
+    # continuations.build_continuation_map() over every document about to be
+    # rendered together, because the answer is the name of the NEXT SHEET --
+    # not the neighbouring spool, which is all the PCF itself knows. Empty
+    # means the sheet was rendered without knowledge of its neighbours, and
+    # only the file's own END-CONNECTION references (if any) are available.
+    continuations: list[Continuation] = field(default_factory=list)
 
 
 @dataclass
@@ -117,6 +172,8 @@ class WeldPosition:
     description: str | None
     neighbors: str
     uci: str = ""        # UNIQUE-COMPONENT-IDENTIFIER of the weld record
+    spool: str = ""      # spool value ("SP-1"; "SP-1 / SP-2" at a boundary)
+    notes: str = ""      # "Field Weld" for inter-spool joints (hybrid mode)
 
 
 @dataclass
@@ -152,6 +209,7 @@ class RenderResult:
     cut_pieces: list[CutPiece]
     bom: list[BomLine] = field(default_factory=list)
     callouts: list[Callout] = field(default_factory=list)
+    continuations: list[Continuation] = field(default_factory=list)
     bom_truncated: bool = False
     cut_truncated: bool = False
     warnings: list[str] = field(default_factory=list)
@@ -190,18 +248,37 @@ class Projector:
         # remap applied before projection. Directions and topology survive;
         # only drawn span lengths change.
         self.warp = None
+        # Plan shear that tilts the flat 45-degree run off vertical; see
+        # set_skew(). 0.0 = pure isometric.
+        self.skew = 0.0
         # Page transform, set by fit():
         self.scale = 1.0
         self.offset = (0.0, 0.0)
+
+    def set_skew(self, degrees: float) -> None:
+        """Tilt the plan diagonal that projects vertical by ``degrees``.
+
+        The shear is ``e, n += k * (e - n) / 2``, which leaves ``e - n``
+        (and so the page y of a plan point) untouched while sliding ``e + n``
+        (page x) by an amount proportional to it. Elevation is not involved
+        at all, so risers stay exactly vertical; the diagonal run picks up a
+        horizontal component and tilts by ``atan(k * sqrt(3))``.
+        """
+        self.skew = math.tan(math.radians(degrees)) / math.sqrt(3.0)
+        self._axis_dirs_cache = None   # the projected axes just moved
+
+    def _project(self, e: float, n: float, z: float) -> Vec2:
+        if self.skew:
+            shift = self.skew * (e - n) / 2
+            e, n = e + shift, n + shift
+        return ((e + n) * _COS30, (e - n) * _SIN30 - z)
 
     def raw(self, p: Vec3) -> Vec2:
         if self.warp is not None:
             p = self.warp(p)
         e, n = _orient_plan(p[0], p[1], self.north_axis)
         e, n = _rotate_quadrant(e, n, self.quadrant)
-        sx = (e + n) * _COS30
-        sy = (e - n) * _SIN30 - p[2]
-        return (sx, sy)
+        return self._project(e, n, p[2])
 
     def fit(self, points: list[Vec3], region: tuple[float, float, float, float]) -> None:
         """Scale/centre the projection into a page-mm region (x, y, w, h)."""
@@ -226,8 +303,7 @@ class Projector:
     def north_arrow_angle(self) -> float:
         """Screen angle (degrees, CCW from +x) of the north direction."""
         e, n = _rotate_quadrant(0.0, 1.0, self.quadrant)
-        sx = (e + n) * _COS30
-        sy = (e - n) * _SIN30
+        sx, sy = self._project(e, n, 0.0)
         return math.degrees(math.atan2(-sy, sx))
 
 
@@ -251,22 +327,77 @@ _NTS_TINY_INCHES = 0.30
 
 
 def _build_nts_warp(points: list[Vec3], scale: float, min_mm: float,
-                    max_mm: float, tiny_world: float):
+                    max_mm: float, tiny_world: float,
+                    keep: list[set[tuple[float, float]]] | None = None,
+                    rigid: list[list[tuple[float, float, float]]] | None = None):
     """Monotonic per-axis remap; distances are clamped via the current page
-    scale (mm targets / scale = world-unit targets)."""
+    scale (mm targets / scale = world-unit targets).
+
+    ``rigid`` is a per-axis list of ``(lo, hi, s)`` intervals to remap with one
+    shared slope ``s`` instead of clamping gap by gap. It is what keeps runs
+    that are **not parallel to a world axis** from being deformed. A run along
+    a world axis draws at a page direction that depends only on which axis it
+    is on, so any monotonic per-axis remap leaves it alone; a skewed run's page
+    direction is ``(sx*dx, sy*dy, sz*dz)``, and the three local slopes have
+    nothing to do with each other. Clamping them independently swings the run
+    to an arbitrary angle -- and swings an elbow leg and the pipe welded to it,
+    collinear in the model but sitting in different cells of the breakpoint
+    grid, to *different* arbitrary angles. Measured on real sheets that came
+    back from review, up to 47 degrees apart: the fitting visibly not on the
+    pipe. Inside a rigid interval every axis uses the same ``s``, so a skewed
+    run maps as ``p -> s*p + c``: direction exactly preserved, collinear stays
+    collinear, parallel stays parallel. See ``_skew_rigid_spans``.
+
+    ``rigid`` wins over ``keep`` where they overlap: a gap being scaled by a
+    shared slope is not being ballooned to ``min_mm``, which is the only thing
+    ``keep`` exists to prevent.
+
+    ``keep`` is a per-axis list of coordinate *intervals* to leave at true
+    proportion. The warp stretches short spans so they can be seen, but not
+    every small gap is a span worth seeing: an eccentric reducer's two weld
+    ends sit on centrelines half an inch to an inch apart, and blowing that
+    up to ``min_mm`` puts a dog-leg in the pipeline seven times the size of
+    the real offset -- and swamps the reducer's own flat side, which is the
+    eccentricity drawn at proportion. See ``_eccentric_offset_pairs``.
+
+    Any gap falling **wholly inside** a protected interval is left alone,
+    rather than only a gap whose two ends *are* the interval. The stricter
+    rule looked conservative and was simply broken: the moment anything else
+    on the sheet sat at a coordinate between a reducer's two ends -- the rest
+    of the spool, routinely, since the reducer straddles the run centreline
+    -- the interval was subdivided, neither sub-gap matched the pair, and the
+    offset was inflated after all. A protected interval is an inch wide at
+    most, so no leg of pipe can hide inside one.
+    """
     from bisect import bisect_right
 
     min_world = min_mm / scale
     max_world = max(max_mm, min_mm) / scale
     axes: list[tuple[list[float], list[float]]] = []
     for ax in range(3):
+        protected = sorted(keep[ax]) if keep else []
+        locked = sorted(rigid[ax]) if rigid else []
         vals = sorted({round(p[ax], 6) for p in points})
         src = [vals[0]]
         dst = [vals[0]]
+        # ``locked`` is sorted and non-overlapping, so the only interval that
+        # can contain a gap is the last one starting at or before it. Binary
+        # search rather than scan, to keep this linear in the number of
+        # coordinates on sheets that carry thousands of both.
+        lows = [lo for lo, _hi, _s in locked]
         for v in vals[1:]:
             gap = v - src[-1]
-            if gap > tiny_world:
-                gap = min(max(gap, min_world), max_world)
+            shared = None
+            if locked:
+                j = bisect_right(lows, src[-1]) - 1
+                if j >= 0 and v <= locked[j][1]:
+                    shared = locked[j][2]
+            if shared is not None:
+                gap *= shared
+            else:
+                inside = any(lo <= src[-1] and v <= hi for lo, hi in protected)
+                if gap > tiny_world and not inside:
+                    gap = min(max(gap, min_world), max_world)
             src.append(v)
             dst.append(dst[-1] + gap)
         axes.append((src, dst))
@@ -287,6 +418,262 @@ def _build_nts_warp(points: list[Vec3], scale: float, min_mm: float,
                 _remap(axes[2][0], axes[2][1], p[2]))
 
     return warp
+
+
+# A direction component below this (inches) is modelling noise, not a second
+# axis the run genuinely travels on. Far under anything a fabricator lays out,
+# and far under the connection tolerance, so it never reclassifies a real run.
+_SKEW_AXIS_FLOOR_INCHES = 1.0 / 64.0
+
+
+def _skew_segments(runs: list[tuple[Vec3, Vec3]], points: list[Vec3],
+                   tol: float, inch_factor: float) -> list[tuple[Vec3, Vec3]]:
+    """Skewed runs, cut at every model point that sits on them.
+
+    A run parallel to a world axis needs none of this: its page direction is
+    the projected axis whatever the warp does to lengths. Everything else is
+    cut into the pieces the sheet actually has landmarks on, so a piece can be
+    compressed or stretched on its own without dragging its neighbours -- a
+    45-degree elbow leg still gets stretched to a visible length beside the
+    twenty-foot diagonal it welds onto.
+
+    "Parallel to an axis" is judged **absolutely**, against a fabrication
+    floor, not as a fraction of the run's own length. Two reasons it cannot
+    be a fraction. A twenty-foot run that drifts two inches sideways is 1%
+    off axis and still a skewed run -- left to the clamp it swings by
+    degrees. And a fraction splits runs that are *collinear*: the same
+    direction reads as skewed on the long pipe and as axis-parallel on the
+    six-inch elbow leg welded to it, one gets a shared slope and the other
+    gets clamped, and the kink this exists to remove comes back at a fifth
+    of its size. The floor is well under anything a fabricator lays out, so
+    only genuine modelling noise falls through it.
+    """
+    from bisect import bisect_left, bisect_right
+
+    floor = _SKEW_AXIS_FLOOR_INCHES / inch_factor
+    # One sorted index per axis, so a run only tests the points inside its own
+    # coordinate slab rather than every point on the sheet -- the naive
+    # product is runs x points, and both run to thousands on a large sheet.
+    indexed = [sorted(points, key=lambda p, ax=ax: p[ax]) for ax in range(3)]
+    keys = [[p[ax] for p in indexed[ax]] for ax in range(3)]
+
+    segments: list[tuple[Vec3, Vec3]] = []
+    for a, b in runs:
+        d = geometry.sub(b, a)
+        length = geometry.length(d)
+        if length < 1e-9:
+            continue
+        if sum(1 for k in range(3) if abs(d[k]) > floor) < 2:
+            continue
+        u = tuple(c / length for c in d)
+        # Take the slab that actually excludes the most: the run's narrowest
+        # axis is not it. A flat 2D offset has zero extent in Z, and in a
+        # mechanical room every point at that elevation is in the Z slab.
+        slabs = []
+        for ax in range(3):
+            lo, hi = sorted((a[ax], b[ax]))
+            slabs.append((bisect_left(keys[ax], lo - tol),
+                          bisect_right(keys[ax], hi + tol), ax))
+        start, stop, pick = min(slabs, key=lambda s: s[1] - s[0])
+        box = [sorted((a[ax], b[ax])) for ax in range(3)]
+        candidates = [p for p in indexed[pick][start:stop]
+                      if all(box[ax][0] - tol <= p[ax] <= box[ax][1] + tol
+                             for ax in range(3))]
+        # Stations are the model's own points, never a point reconstructed
+        # from t: the warp's breakpoints are the model coordinates rounded to
+        # six places, and a claim whose edge misses one of them by a float ulp
+        # stops covering the gap it was built for.
+        stations = {0.0: a, length: b}
+        for p in candidates:
+            off = geometry.sub(p, a)
+            t = sum(off[k] * u[k] for k in range(3))
+            if t <= tol or t >= length - tol:
+                continue
+            if geometry.length(tuple(off[k] - t * u[k] for k in range(3))) <= tol:
+                stations[t] = p
+        ordered = [stations[t] for t in sorted(stations)]
+        segments.extend(zip(ordered, ordered[1:]))
+    return segments
+
+
+def _skew_rigid_spans(proj: Projector, segments: list[tuple[Vec3, Vec3]],
+                      tiny_world: float, min_mm: float, max_mm: float,
+                      ) -> list[list[tuple[float, float, float]]] | None:
+    """Coordinate intervals the warp must remap with one shared slope.
+
+    Each skewed segment asks for the slope that lands it in
+    ``[min_mm, max_mm]`` on the page -- the same target the gap-by-gap clamp
+    aims at -- and claims its own extent on each of the three axes. Because a
+    claim covers all three axes at once, the segment maps as ``p -> s*p + c``:
+    its direction is untouched, and two segments joined end to end stay in
+    line however differently they are scaled.
+
+    Two segments whose claims overlap on any axis cannot both have their way,
+    since the axis remap is a function. Those are merged into one group under
+    one slope, iterated to a fixed point so that in the end no two groups
+    overlap anywhere. The degenerate outcome -- one group across the whole
+    sheet -- is a sheet drawn at true proportion, which is the honest answer
+    for geometry that cannot be axis-warped without bending.
+
+    Takes the segments from ``_skew_segments``, which depend only on the
+    model and are cut once for the whole warp loop. Returns None when the
+    sheet is orthogonal, which is the common case: the warp is then built
+    exactly as it was before this existed.
+    """
+    if not segments:
+        return None
+
+    # Page length of each segment as the warp is about to leave it: the rigid
+    # map is p -> s*p + c, so its projected length is s * (unwarped projected
+    # length) * scale. Measure unwarped, then solve for s. Sub-tolerance gaps
+    # (modelled weld root gaps) are left alone, exactly as the clamp does.
+    warp, proj.warp = proj.warp, None
+    try:
+        lengths: list[float | None] = []
+        for a, b in segments:
+            pa, pb = proj.raw(a), proj.raw(b)
+            page = math.hypot(pb[0] - pa[0], pb[1] - pa[1]) * proj.scale
+            # Sub-tolerance gaps are modelled weld root gaps. They ride the
+            # group's slope like everything else, but they must not be the
+            # thing that *sets* it: asking a 1/16" gap to reach nts_min_mm
+            # would blow the group up by two orders of magnitude.
+            lengths.append(None if page < 1e-9
+                           or geometry.dist(a, b) <= tiny_world else page)
+    finally:
+        proj.warp = warp
+
+    boxes = [[(round(min(a[ax], b[ax]), 6), round(max(a[ax], b[ax]), 6))
+              for ax in range(3)] for a, b in segments]
+
+    group = list(range(len(segments)))
+
+    def root(i: int) -> int:
+        while group[i] != i:
+            group[i] = group[group[i]]
+            i = group[i]
+        return i
+
+    # "No two groups overlap on any axis" is the same statement as "no two
+    # *claims* from different groups overlap", because a group's claims are
+    # exactly its members'. So one sweep per axis reaches the fixed point --
+    # sort by lower edge, and chain each claim onto the run of claims it
+    # touches. No iterating to convergence, and no pairwise comparison.
+    for ax in range(3):
+        order = sorted((i for i in range(len(segments))
+                        if boxes[i][ax][1] > boxes[i][ax][0]),
+                       key=lambda i: boxes[i][ax])
+        reach = float("-inf")
+        head = None
+        for i in order:
+            lo, hi = boxes[i][ax]
+            if head is not None and lo < reach:
+                group[root(i)] = root(head)
+                reach = max(reach, hi)
+            else:
+                head, reach = i, hi
+
+    # One slope per group, so relative proportions *inside* a group are fixed
+    # whatever it is; all it decides is how big the group is beside the rest
+    # of the sheet. Take the smallest slope that lifts the group's shortest
+    # segment to nts_min_mm, then cap it so its longest stays under
+    # nts_max_mm. When the group's own span ratio exceeds max/min the two
+    # bounds cross and no slope satisfies both: the cap wins, so the sheet is
+    # never blown off the page, and the group prints at true proportion --
+    # the honest answer for geometry that cannot be axis-warped without
+    # bending. Staying at 1.0 when neither bound bites keeps a group that is
+    # already readable exactly where the model put it.
+    bounds: dict[int, tuple[float, float]] = {}
+    for i, page in enumerate(lengths):
+        if page is None:
+            continue
+        r = root(i)
+        lo, hi = bounds.get(r, (0.0, float("inf")))
+        bounds[r] = (max(lo, min_mm / page), min(hi, max_mm / page))
+    slope: dict[int, float] = {}
+    for r, (lo, hi) in bounds.items():
+        slope[r] = min(max(1.0, lo), hi) if lo <= hi else hi
+
+    spans: list[list[tuple[float, float, float]]] = []
+    for ax in range(3):
+        claims = sorted((boxes[i][ax][0], boxes[i][ax][1], slope.get(root(i), 1.0))
+                        for i in range(len(segments))
+                        if boxes[i][ax][1] > boxes[i][ax][0])
+        merged: list[tuple[float, float, float]] = []
+        for lo, hi, s in claims:
+            if merged and lo < merged[-1][1] and s == merged[-1][2]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], hi), s)
+            else:
+                merged.append((lo, hi, s))
+        spans.append(merged)
+    return spans
+
+
+# ---------------------------------------------------------------------------
+# Isometric skew of flat 45-degree runs
+#
+# In a true isometric both plan axes project at 30 degrees, so a run that is
+# flat to the ground but bearing 45/135/225/315 degrees -- half of it along
+# each plan axis -- projects to a dead vertical line, indistinguishable from
+# a riser or a downcomer. Drafters break the tie by hand with a visual trick:
+# the diagonal run is drawn about 10 degrees off vertical. Nothing about the
+# pipe changes, only the picture; the dimensions, cut lengths and BOM are all
+# still taken from the true model.
+#
+# Projector.set_skew() is that trick as a plan shear. It moves ONLY the
+# diagonal that would collide: risers stay exactly vertical, and the plan
+# axes shift by about 2 degrees off 30 (a 45-degree line cannot be tilted by
+# a projection that leaves both axes it is made of untouched -- something has
+# to give, and 2 degrees on the axes buys 10 on the diagonal).
+#
+# It is applied only when the sheet actually has such a run, so an orthogonal
+# spool -- the common case -- still draws as a textbook isometric.
+
+# |dz| under this fraction of a run's length counts as flat to the ground.
+_SKEW_FLAT_FRACTION = 0.05
+# A flat run drawn within ~8.5 degrees of vertical is reading as a riser.
+_SKEW_VERTICAL_TAN = 0.15
+
+
+def _straight_runs(comps: list[tuple[Component, str]]) -> list[tuple[Vec3, Vec3]]:
+    """The straight pipe centrelines the sheet draws, in world coordinates.
+
+    Pipe bodies plus each leg of an elbow -- the elbow's end-to-end chord is
+    deliberately excluded, since on a 90 it is a plan diagonal that is never
+    drawn (the symbol turns at the corner).
+    """
+    runs: list[tuple[Vec3, Vec3]] = []
+    for comp, _ref in comps:
+        cls = classify(comp.type)
+        eps = [p.xyz for p in comp.end_points]
+        if len(eps) < 2:
+            continue
+        if cls == "PIPE":
+            runs.append((eps[0], eps[1]))
+        elif cls == "ELBOW" and comp.centre_points:
+            corner = comp.centre_points[0].xyz
+            runs.append((eps[0], corner))
+            runs.append((corner, eps[1]))
+    return runs
+
+
+def _draws_flat_run_vertically(proj: Projector,
+                               runs: list[tuple[Vec3, Vec3]]) -> bool:
+    """True when some run flat to the ground projects (near) vertical.
+
+    Judged through the projector as configured, warp included: whether the
+    collision actually happens on this sheet is a question about the picture,
+    not about the model.
+    """
+    for a, b in runs:
+        delta = geometry.sub(b, a)
+        world_len = geometry.length(delta)
+        if world_len < 1e-9 or abs(delta[2]) > _SKEW_FLAT_FRACTION * world_len:
+            continue  # a riser or a sloped run: vertical is the honest answer
+        pa, pb = proj.raw(a), proj.raw(b)
+        dx, dy = pb[0] - pa[0], pb[1] - pa[1]
+        if abs(dy) > 1e-9 and abs(dx) <= _SKEW_VERTICAL_TAN * abs(dy):
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -395,31 +782,192 @@ class _Canvas:
         else:
             self.pdf.text(x - (width / 2 if centred else 0), y, message)
 
+    def iso_text(self, baseline: Vec2, message: str, size: float,
+                 along: Vec2, up: Vec2) -> None:
+        """Draw text *skewed onto an isometric plane*, not merely rotated.
+
+        ``along`` is the direction the baseline runs and ``up`` the direction
+        the glyph strokes rise -- two projected world axes, so the letters lie
+        on the same plane as the callout that carries them. Rotation alone
+        cannot do this: it keeps the glyphs square to their own baseline,
+        which reads as flat text pasted onto an isometric picture. What a
+        drafter does by hand (and what AutoCAD's isometric text styles do) is
+        rotate *and* oblique, which is exactly the linear map that sends the
+        text-space axes onto the plane's two axes.
+
+        The text is centred on ``baseline`` along the baseline direction: the
+        half-width shift is applied before the transform, so it is carried
+        onto the plane with everything else. The background is knocked out
+        white first, in the same frame, so a value landing on a centreline
+        stays readable -- and so that the knockout is the shape of the text
+        rather than an upright box several times its size.
+        """
+        try:
+            from fpdf.drawing_primitives import Transform
+        except ImportError:  # fpdf2 < 2.8
+            from fpdf.drawing import Transform
+
+        self.pdf.set_font("Helvetica", size=size)
+        width = self.pdf.get_string_width(message)
+        cap = _cap_height_mm(size)
+        x, y = baseline
+        # PDF matrix [a b c d e f]: x' = a.x + c.y + e, y' = b.x + d.y + f.
+        # Text space has x along the baseline and y *down*, so (1,0) -> along
+        # and (0,1) -> -up.
+        matrix = Transform(along[0], along[1], -up[0], -up[1], 0.0, 0.0)
+        pad = 0.35
+        with self.pdf.transform(matrix.about(x, y)):
+            with self.pdf.local_context():
+                self.pdf.set_fill_color(255, 255, 255)
+                self.pdf.rect(x - width / 2 - pad, y - cap - pad,
+                              width + 2 * pad, cap + 2 * pad, style="F")
+            self.pdf.text(x - width / 2, y, message)
+
     def place_label(self, anchor: Vec2, w: float, h: float, away_from: Vec2,
-                    min_leader: float = 5.0) -> Vec2:
-        """Find a label centre near anchor that avoids earlier labels."""
-        direction = _v2_norm(_v2_sub(anchor, away_from))
-        if direction == (0.0, 0.0):
-            direction = (0.7071, -0.7071)
+                    min_leader: float = 5.0, avoid_geometry: bool = False,
+                    clearance: float = 0.0) -> Vec2:
+        """Find a label centre near anchor that avoids earlier labels.
+
+        Candidates are swept around a *ring* of directions at increasing
+        radius, ordered so the natural placement -- straight out from the
+        drawing centre, shortest leader -- is tried first and still wins
+        whenever it is free. The search used to run along that one ray only,
+        which meant that once it walked past the edge of the drawing region
+        ``_clamp`` pinned every remaining candidate to the same point and the
+        rest of the budget was spent re-testing it.
+
+        With ``avoid_geometry`` the drawn segments are scored as well as the
+        earlier label boxes. That is what keeps a spool label off the pipeline
+        it names: without it the placer knows only about other labels and will
+        happily drop a box straight onto a centreline.
+
+        ``clearance`` (page mm, before spread) widens the box for that
+        geometry test only, so the label has to keep real whitespace rather
+        than merely not intersect. Not intersecting is a low bar: a box whose
+        edge grazes a centreline scores zero and is accepted at the shortest
+        leader, which is how these came out legibly placed but visually
+        crowded against the run.
+
+        If nothing is clean, the least-bad candidate is returned rather than
+        the anchor itself -- a label sitting exactly on its own component was
+        the old fallback and it is the worst position available.
+        """
+        pos, box, _score = self._best_placement(
+            anchor, w, h, away_from, min_leader, avoid_geometry, clearance)
+        self.label_boxes.append(box)
+        return pos
+
+    def place_label_multi(self, anchors: list[Vec2], w: float, h: float,
+                          away_from: Vec2, min_leader: float = 5.0,
+                          avoid_geometry: bool = False, clearance: float = 0.0,
+                          anchor_cost=None) -> tuple[Vec2, Vec2]:
+        """Place one label, choosing among several places to *point at*.
+
+        ``place_label`` is good at moving the box and cannot move the leader's
+        foot, so a component that happens to have a fitting sitting on its
+        anchor gets a leader landing on that fitting every time -- which is
+        what a pipe with an olet welded on at its midpoint looks like. Given a
+        list of anchors it scores each one's best placement and takes the pair
+        that wins, so the callout can step along the run to somewhere clear.
+
+        ``anchor_cost(anchor) -> float`` prices the anchor itself: a foot
+        landing on a neighbouring fitting or a weld dot is bad however good
+        the box above it is. Anchors are offered best-first, so a tie leaves
+        the caller's preferred anchor (the midpoint) in place.
+
+        Returns ``(anchor, position)``.
+        """
+        best: tuple[float, Vec2, Vec2, tuple] | None = None
+        for anchor in anchors:
+            pos, box, score = self._best_placement(
+                anchor, w, h, away_from, min_leader, avoid_geometry, clearance)
+            score += anchor_cost(anchor) if anchor_cost else 0.0
+            if best is None or score < best[0]:
+                best = (score, anchor, pos, box)
+            if score <= 0.0:
+                break       # the preferred anchor is clean; stop looking
+        assert best is not None
+        self.label_boxes.append(best[3])
+        return best[1], best[2]
+
+    def _best_placement(self, anchor: Vec2, w: float, h: float, away_from: Vec2,
+                        min_leader: float, avoid_geometry: bool,
+                        clearance: float,
+                        ) -> tuple[Vec2, tuple[float, float, float, float], float]:
+        """The sweep behind ``place_label``, without committing the box.
+
+        Split out so an anchor can be *scored* before it is chosen. Returns
+        ``(position, box, score)``; a score of 0.0 means nothing was hit.
+        """
+        outward = _v2_norm(_v2_sub(anchor, away_from))
+        if outward == (0.0, 0.0):
+            outward = (0.7071, -0.7071)
         leader = min_leader * self.spread
         step = 2.5 * self.spread
-        distance = leader
-        for attempt in range(24):
-            candidate = _v2_add(anchor, _v2_scale(direction, distance))
-            candidate = self._clamp(candidate, w, h)
+
+        # Angular offsets from `outward`, nearest first, alternating sides.
+        angles = [0.0]
+        for k in range(1, 7):
+            angles.extend((k * math.pi / 6, -k * math.pi / 6))
+        rings = [leader + r * step * 1.6 for r in range(4)]
+
+        # Cost of *wanting* a candidate, independent of what it collides with:
+        # short leaders and small angles off outward are preferred.
+        cands = sorted(
+            ((dist, ang) for dist in rings for ang in angles),
+            key=lambda da: 0.05 * da[0] + 0.4 * abs(da[1]),
+        )
+
+        grow = clearance * self.spread
+        near = (self._segments_near(anchor, rings[-1] + max(w, h) + grow)
+                if avoid_geometry else ())
+
+        best: Vec2 | None = None
+        best_box: tuple[float, float, float, float] | None = None
+        best_score = 0.0
+        for dist, ang in cands:
+            ca, sa = math.cos(ang), math.sin(ang)
+            direction = (outward[0] * ca - outward[1] * sa,
+                         outward[0] * sa + outward[1] * ca)
+            candidate = self._clamp(_v2_add(anchor, _v2_scale(direction, dist)), w, h)
             box = (candidate[0] - w / 2, candidate[1] - h / 2, w, h)
-            if not any(_boxes_overlap(box, other, self.pad)
-                       for other in self.label_boxes):
-                self.label_boxes.append(box)
-                return candidate
-            distance += step
-            if attempt == 11:
-                # Half the budget spent: try the opposite side.
-                direction = _v2_scale(direction, -1.0)
-                distance = leader
-        fallback = self._clamp(anchor, w, h)
-        self.label_boxes.append((fallback[0] - w / 2, fallback[1] - h / 2, w, h))
-        return fallback
+            score = 5.0 * sum(1 for other in self.label_boxes
+                              if _boxes_overlap(box, other, self.pad))
+            if near:
+                # Graded, so that when nothing is clean the least-bad
+                # candidate is the roomiest one rather than merely the one
+                # with the shortest leader: crossing a line costs twice what
+                # crowding it does. With no clearance asked for, the two
+                # boxes are the same and this is the old flat count.
+                clear_box = (box[0] - grow, box[1] - grow,
+                             box[2] + 2 * grow, box[3] + 2 * grow)
+                for p, q in near:
+                    if not _seg_hits_box(p, q, clear_box):
+                        continue
+                    score += 3.0 if _seg_hits_box(p, q, box) else 1.5
+            if score <= 0.0:
+                return candidate, box, 0.0
+            score += 0.05 * dist + 0.4 * abs(ang)
+            if best is None or score < best_score:
+                best, best_box, best_score = candidate, box, score
+
+        assert best is not None and best_box is not None
+        return best, best_box, best_score
+
+    def _segments_near(self, point: Vec2, radius: float) -> list[tuple[Vec2, Vec2]]:
+        """Drawn segments whose bounding box comes within `radius` of `point`.
+
+        Placement only ever moves a label a bounded distance from its anchor,
+        so scoring it against every segment on the sheet is wasted work -- on
+        a busy drawing that is thousands of segments per candidate position.
+        """
+        px, py = point
+        near = []
+        for p, q in self.segments:
+            if (min(p[0], q[0]) - radius <= px <= max(p[0], q[0]) + radius
+                    and min(p[1], q[1]) - radius <= py <= max(p[1], q[1]) + radius):
+                near.append((p, q))
+        return near
 
     def _clamp(self, pos: Vec2, w: float, h: float) -> Vec2:
         if self.bounds is None:
@@ -487,25 +1035,50 @@ def render_pdf(
     projector = Projector(options)
     projector.fit(all_points, draw_region)
 
+    reducer_runs = _reducer_runs(doc)
+
     if options.not_to_scale and len(all_points) > 1:
         # Fixed-count iteration: the warp targets depend on the page scale
         # and the scale depends on the warped extents, so refit a few times.
         # Deterministic -- same model and options always converge identically.
         tiny_world = _NTS_TINY_INCHES / coord_to_inch_factor(doc.units_coords)
+        keep = _eccentric_offset_pairs(doc, reducer_runs)
+        centrelines = _straight_runs(comps)
+        skew_segments = _skew_segments(
+            centrelines, all_points, geometry.model_tolerance(doc),
+            coord_to_inch_factor(doc.units_coords))
         for _ in range(_NTS_ITERATIONS):
+            rigid = _skew_rigid_spans(projector, skew_segments, tiny_world,
+                                      options.nts_min_mm, options.nts_max_mm)
             projector.warp = _build_nts_warp(
                 all_points, projector.scale,
-                options.nts_min_mm, options.nts_max_mm, tiny_world)
+                options.nts_min_mm, options.nts_max_mm, tiny_world, keep, rigid)
             projector.fit(all_points, draw_region)
+
+    # Flat 45-degree runs project vertical, exactly like a riser; tilt them
+    # off vertical so the sheet can be read. Checked against the projector as
+    # already configured, so the warp is accounted for, and skipped entirely
+    # when nothing on this sheet collides.
+    skew_deg = max(0.0, min(20.0, options.skew_deg))
+    if skew_deg and _draws_flat_run_vertically(projector, _straight_runs(comps)):
+        projector.set_skew(skew_deg)
+        projector.fit(all_points, draw_region)
 
     draw_centre = (draw_region[0] + draw_region[2] / 2,
                    draw_region[1] + draw_region[3] / 2)
 
     # ---- symbol pass -----------------------------------------------------
+    flange_face_pts = _flange_faces(doc)
+    olet_header_pts = _olet_header_points(doc)
+    olet_branch_conn = _olet_branch_connected(doc)
+    flange_bar_mm = max(1.0, options.flange_bar_mm)
     anchors: dict[int, Vec2] = {}
     for idx, (comp, _ref) in enumerate(comps):
         try:
-            anchor = _draw_component(canvas, projector, comp, doc)
+            anchor = _draw_component(canvas, projector, comp, doc,
+                                     flange_face_pts, flange_bar_mm,
+                                     olet_header_pts, olet_branch_conn,
+                                     reducer_runs)
         except Exception as exc:  # defensive: a bad record must not kill the sheet
             warnings.append(f"component {idx} ({comp.type}): not drawn ({exc})")
             anchor = None
@@ -516,11 +1089,14 @@ def render_pdf(
     # The numbered balloons are drawn as an overlay layer by the weld-tracking
     # system, not on the sheet -- but every weld's page position is still
     # captured here so the weld-map upload has something to anchor to.
-    welds = derive_welds(doc, detect_ffw=options.detect_ffw)
+    welds = derive_welds(doc, detect_ffw=options.detect_ffw,
+                         spool_key=options.spool_key)
     weld_positions: list[WeldPosition] = []
+    weld_dots: list[Vec2] = []
     for weld in welds:
         dot = projector.page(weld.xyz)
-        canvas.dot(dot, r=0.9)
+        weld_dots.append(dot)
+        _draw_weld_symbol(canvas, projector, weld, dot)
         nps = format_nps(bore_to_nps(weld.bore, doc.units_bore)) if weld.bore else "?"
         weld_positions.append(WeldPosition(
             number=weld.number, label=weld.label, joint=weld.joint, nps=nps,
@@ -529,7 +1105,13 @@ def render_pdf(
             pipeline=weld.pipeline, description=weld.description,
             neighbors=" | ".join(weld.neighbors),
             uci=weld.uci or "",
+            spool=weld.spool, notes=weld.notes,
         ))
+
+    # ---- spool labels + field-weld tags (hybrid mode) ----------------------
+    if options.spool_key:
+        _draw_spool_annotations(canvas, projector, comps, anchors, doc,
+                                options.spool_key, welds, draw_centre)
 
     # ---- notes (before dims/callouts so both route around the block) -------
     if options.notes:
@@ -539,23 +1121,35 @@ def render_pdf(
     if options.not_to_scale:
         _draw_nts_stamp(canvas, draw_region)
 
+    # ---- continuations (before dims/callouts: they are the bigger blocks) ---
+    drawn_continuations: list[Continuation] = []
+    for cont in options.continuations:
+        if not cont.label:
+            continue
+        _draw_continuation(canvas, projector, cont, doc, options, draw_centre)
+        drawn_continuations.append(cont)
+        if not cont.resolved:
+            warnings.append(
+                f"continuation at {_coordinate_text(cont.point, doc, options)} "
+                f"is labelled from the PCF's own reference ({cont.reference}) "
+                "-- no drawing in this render set owns the other side of that "
+                "joint")
+
     # ---- dimensions --------------------------------------------------------
     dimensions: list[Dimension] = []
     if options.show_dimensions:
         dimensions = infer_dimensions(doc)
         if options.dims_sidecar:
             dimensions = merge_with_sidecar(dimensions, load_sidecar(options.dims_sidecar))
-        # Legs shorter than the dims module's readability threshold are
-        # treated as zero when classifying a dimension as axis-aligned /
-        # planar offset / 3D offset.
-        box = geometry.bounding_box(all_points)
-        diag = geometry.dist(box[0], box[1]) if box else 1.0
-        min_leg = max(diag * _MIN_DIM_FRACTION, 1e-9)
         for dim in dimensions:
             if dim.suppressed:
                 continue
-            _draw_dimension(canvas, projector, dim, doc.units_coords,
-                            draw_centre, min_leg)
+            if not _draw_dimension(canvas, projector, dim, doc.units_coords,
+                                   draw_centre):
+                warnings.append(
+                    f"dimension {dim.landmark_from} -> {dim.landmark_to} "
+                    f"({dim.computed_text(doc.units_coords)}) too small to draw "
+                    f"-- it is in the sidecar but not on the sheet")
 
     # ---- callouts -----------------------------------------------------------
     bom_rows = _build_bom(doc, comps)
@@ -565,7 +1159,9 @@ def render_pdf(
     callouts: list[Callout] = []
     if options.show_bom:
         callouts = _draw_callouts(canvas, projector, comps, anchors,
-                                  bom_rows, pipe_labels, draw_centre)
+                                  bom_rows, pipe_labels, draw_centre,
+                                  every_instance=options.balloon_every_instance,
+                                  weld_dots=weld_dots)
 
     # ---- furniture ----------------------------------------------------------
     _draw_border(canvas, page_w, page_h, border)
@@ -605,6 +1201,7 @@ def render_pdf(
         cut_pieces=cut_pieces,
         bom=bom_lines,
         callouts=callouts,
+        continuations=drawn_continuations,
         bom_truncated=bom_truncated,
         cut_truncated=cut_truncated,
         warnings=warnings,
@@ -612,11 +1209,472 @@ def render_pdf(
 
 
 # ---------------------------------------------------------------------------
+# Spool annotations (hybrid distance-split mode)
+
+
+def _box_edge_toward(pos: Vec2, target: Vec2, w: float, h: float) -> Vec2:
+    """Where the ray pos->target crosses the w x h box centred on pos."""
+    d = _v2_sub(target, pos)
+    tx = (w / 2) / abs(d[0]) if abs(d[0]) > 1e-9 else float("inf")
+    ty = (h / 2) / abs(d[1]) if abs(d[1]) > 1e-9 else float("inf")
+    return _v2_add(pos, _v2_scale(d, min(tx, ty, 1.0)))
+
+
+# The sheet's reading size, in points. The fab/spool label set it -- it is
+# the mark a fabricator on a noisy shop floor has to read first -- and the
+# dimension values and title-block entries are held to the same size, because
+# they are read in the same conditions and at the same arm's length. They used
+# to be 6.0 and 6.5/5.0 against the label's 8, which read as small print.
+_SHEET_FONT = 8.0
+
+# Whitespace a spool label must keep from any drawn line, in page mm before
+# spread. Merely not intersecting is not enough: a box that grazes a
+# centreline is legible but reads as crowded onto the run it names.
+_SPOOL_LABEL_CLEARANCE_MM = 2.2
+
+# How far off the centreline an "F.W." tag stands, in page mm before spread.
+# Clear of a 0.55 mm run line and its weld dot, close enough to still read as
+# belonging to that joint.
+_FW_STANDOFF_MM = 3.6
+
+
+def _draw_spool_annotations(canvas: _Canvas, proj: Projector,
+                            comps: list[tuple[Component, str]],
+                            anchors: dict[int, Vec2], doc: PcfDocument,
+                            spool_key: str, welds: list[Weld],
+                            draw_centre: Vec2) -> None:
+    """Label each spool region and tag every inter-spool joint "F.W.".
+
+    The dashed-outline labels distinguish spool ids from the square material
+    callouts; the F.W. tags declare on the sheet face the field welds that
+    the welds CSV declares in its notes column. Weld dots never move.
+    """
+    spool_of = component_spools(doc, spool_key)
+    groups: dict[str, list[int]] = {}
+    for idx, value in enumerate(spool_of):
+        if value is not None:
+            groups.setdefault(value, []).append(idx)
+
+    for value, members in groups.items():
+        pts = []
+        for idx in members:
+            point = anchors.get(idx)
+            if point is None:
+                comp_points = comps[idx][0].all_points()
+                if not comp_points:
+                    continue
+                point = proj.page(comp_points[0].xyz)
+            pts.append(point)
+        if not pts:
+            continue
+        centroid = (sum(p[0] for p in pts) / len(pts),
+                    sum(p[1] for p in pts) / len(pts))
+        anchor = min(pts, key=lambda p: _v2_len(_v2_sub(p, centroid)))
+        canvas.pdf.set_font("Helvetica", size=_SHEET_FONT)
+        w = canvas.pdf.get_string_width(value) + 4.0
+        h = 5.0
+        # Spool labels are the first thing placed on the sheet, so without
+        # geometry avoidance the very first candidate is accepted whatever it
+        # lands on -- which is how these ended up struck through by the run
+        # they name.
+        pos = canvas.place_label(anchor, w, h, draw_centre, min_leader=12.0,
+                                 avoid_geometry=True,
+                                 clearance=_SPOOL_LABEL_CLEARANCE_MM)
+        corners = [(pos[0] - w / 2, pos[1] - h / 2), (pos[0] + w / 2, pos[1] - h / 2),
+                   (pos[0] + w / 2, pos[1] + h / 2), (pos[0] - w / 2, pos[1] + h / 2)]
+        # Knock out whatever is behind the text before drawing it: even a
+        # near miss leaves a centreline running through the letters.
+        with canvas.pdf.local_context():
+            canvas.pdf.set_fill_color(255, 255, 255)
+            canvas.pdf.rect(pos[0] - w / 2, pos[1] - h / 2, w, h, style="F")
+        for a, b in zip(corners, corners[1:] + corners[:1]):
+            canvas.dashed(a, b, width=0.25, dash=0.9)
+        canvas.text((pos[0], pos[1] + 1.0), value, size=_SHEET_FONT)
+        edge = _box_edge_toward(pos, anchor, w, h)
+        if _v2_len(_v2_sub(anchor, edge)) > 1.0:
+            canvas.dashed(edge, anchor, width=0.2, dash=0.9)
+
+    for weld in welds:
+        if weld.notes != "Field Weld":
+            continue
+        dot = proj.page(weld.xyz)
+        canvas.pdf.set_font("Helvetica", size=6)
+        w = canvas.pdf.get_string_width("F.W.") + 1.6
+        h = 3.2
+        along = None
+        if weld.insert_toward is not None:
+            along = _v2_norm(_v2_sub(proj.page(weld.insert_toward), dot))
+        if along in (None, (0.0, 0.0)):
+            # No pipe-like neighbour to take a direction from: fall back to
+            # the free-placed horizontal tag with a leader.
+            pos = canvas.place_label(dot, w, h, draw_centre, min_leader=3.5)
+            canvas.text((pos[0], pos[1] + 0.8), "F.W.", size=6)
+            edge = _box_edge_toward(pos, dot, w, h)
+            if _v2_len(_v2_sub(dot, edge)) > 2.0:
+                canvas.line(edge, dot, width=0.2, record=False)
+            continue
+
+        # Set parallel to the centreline and stood off it, the way a field
+        # weld is tagged by hand. Free-placed horizontally the tag came to
+        # rest across the pipe at whatever angle the run happened to be, and
+        # four letters lying over a centreline are not readable.
+        angle = math.degrees(math.atan2(-along[1], along[0]))
+        if angle > 90 or angle < -90:
+            angle += 180          # never upside down
+        off = _v2_perp(along)
+        away = _v2_sub(dot, draw_centre)
+        if off[0] * away[0] + off[1] * away[1] < 0:
+            off = _v2_scale(off, -1.0)      # stand it off outwards
+        pos = _v2_add(dot, _v2_scale(off, _FW_STANDOFF_MM * canvas.spread))
+        # Knock the background out before drawing: a near miss still leaves a
+        # centreline or an extension line running through the letters. The
+        # knockout is rotated *with* the text -- squared to the page it is
+        # much taller than the glyphs at 30 degrees and takes a bite out of
+        # the run line and the weld dot it is standing next to.
+        with canvas.pdf.local_context():
+            canvas.pdf.set_fill_color(255, 255, 255)
+            with canvas.pdf.rotation(angle, pos[0], pos[1]):
+                canvas.pdf.rect(pos[0] - w / 2, pos[1] - h / 2, w, h, style="F")
+        # Reserved against the upright AABB, which is the conservative box.
+        box = _text_aabb(pos, w, h, angle)
+        canvas.text((pos[0], pos[1] + 0.8), "F.W.", size=6, angle=angle)
+        canvas.label_boxes.append(box)
+
+
+# ---------------------------------------------------------------------------
+# Continuation callouts
+#
+# Every point where the piping runs off the sheet is marked with the run
+# carried a little past the hand-off, an arrowhead on the end of it, and a
+# block naming the drawing it continues onto plus the plant coordinates of
+# that point. The coordinates are what lets a fitter or a surveyor tie the
+# two sheets together in the field without hunting for the matching end, so
+# they are printed whether or not the drawing name resolved.
+#
+# The name is the NEXT RENDERED DRAWING. It cannot come from the PCF: the
+# file knows only which *pipeline or spool* carries on, and a sheet is not a
+# spool -- a distance split puts several spools on one drawing. See
+# continuations.py for how the set of sheets is cross-matched. The file's own
+# reference is used only as a last resort, and says so in the warnings.
+
+_CONT_FONT = 5.2
+_CONT_CAP = _cap_height_mm(_CONT_FONT)
+_CONT_STUB_MM = 5.5          # how far the run is carried past the hand-off
+_CONT_PAD_MM = 1.1           # padding inside the block
+_CONT_LINE_MM = 2.6          # line pitch inside the block
+_CONT_CLEARANCE_MM = 1.6     # whitespace the block keeps from drawn geometry
+
+
+def _coordinate_lines(point: Vec3, doc: PcfDocument,
+                      options: RenderOptions) -> list[str]:
+    """The hand-off point as plant coordinates, in two printable lines.
+
+    Written as North / East / Elevation because that is what the model's
+    coordinates *are* once ``north_axis`` has said which way the plan is
+    turned -- the same orientation the north arrow on this sheet shows. The
+    viewing quadrant is deliberately not applied: it picks the corner the
+    drawing is seen from and moves nothing in the plant.
+    """
+    east, north = _orient_plan(point[0], point[1], options.north_axis)
+    inch = coord_to_inch_factor(doc.units_coords)
+
+    def fmt(value: float) -> str:
+        return format_feet_inches(value * inch, force_feet=True)
+
+    return [f"N {fmt(north)}   E {fmt(east)}", f"EL {fmt(point[2])}"]
+
+
+def _coordinate_text(point: Vec3, doc: PcfDocument,
+                     options: RenderOptions) -> str:
+    return "  ".join(_coordinate_lines(point, doc, options))
+
+
+def _draw_continuation(canvas: _Canvas, proj: Projector, cont: Continuation,
+                       doc: PcfDocument, options: RenderOptions,
+                       draw_centre: Vec2) -> None:
+    """One continuation mark: arrow along the run + the drawing/coords block."""
+    at = proj.page(cont.point)
+    out: Vec2 | None = None
+    if cont.inboard is not None:
+        out = _v2_norm(_v2_sub(at, proj.page(cont.inboard)))
+    if not out or out == (0.0, 0.0):
+        out = _v2_norm(_v2_sub(at, draw_centre)) or (0.7071, -0.7071)
+
+    tip = _v2_add(at, _v2_scale(out, _CONT_STUB_MM))
+    canvas.line(at, tip, width=0.35)
+    _draw_arrowhead(canvas, tip, _v2_scale(out, -1.0))
+
+    lines = [f"CONT ON {cont.label}", *_coordinate_lines(cont.point, doc, options)]
+    canvas.pdf.set_font("Helvetica", size=_CONT_FONT)
+    text_w = max(canvas.pdf.get_string_width(line) for line in lines)
+    w = text_w + 2 * _CONT_PAD_MM
+    h = len(lines) * _CONT_LINE_MM + 2 * _CONT_PAD_MM - (_CONT_LINE_MM - _CONT_CAP)
+    pos = canvas.place_label(tip, w, h, draw_centre, min_leader=7.0,
+                             avoid_geometry=True, clearance=_CONT_CLEARANCE_MM)
+
+    with canvas.pdf.local_context():
+        canvas.pdf.set_fill_color(255, 255, 255)
+        canvas.pdf.set_line_width(0.3)
+        canvas.pdf.rect(pos[0] - w / 2, pos[1] - h / 2, w, h, style="DF")
+    top = pos[1] - h / 2 + _CONT_PAD_MM + _CONT_CAP
+    for n, line in enumerate(lines):
+        canvas.text((pos[0], top + n * _CONT_LINE_MM), line, size=_CONT_FONT)
+
+    edge = _box_edge_toward(pos, tip, w, h)
+    if _v2_len(_v2_sub(tip, edge)) > 0.8:
+        canvas.line(edge, tip, width=0.15)
+
+
+# ---------------------------------------------------------------------------
 # Component symbols
 
 
+def _olet_header_points(doc: PcfDocument) -> dict[int, tuple[Vec3, Vec3]]:
+    """For each olet, the two end points of the header run it sits on.
+
+    A set-on olet record carries only its CENTRE-POINT (on the header
+    centreline) and its branch point -- it has no end points of its own, and
+    it lands mid-pipe so the connectivity graph does not join it to the
+    header either. To draw the fitting *tangent to the pipeline*, as a
+    fabricator expects, we have to go and find the run its centre lies on.
+
+    Returns the run's own end points rather than a direction, so the caller
+    can project both. The header is *drawn* as the straight page segment
+    between those two projections, so a direction taken from them is exactly
+    parallel to the line on the sheet -- which a direction sampled a short
+    way along the axis is not, once the not-to-scale warp has had its way.
+    """
+    comps = doc.real_components()
+    tol = geometry.model_tolerance(doc)
+    out: dict[int, tuple[Vec3, Vec3]] = {}
+    for comp in comps:
+        if classify(comp.type) != "OLET" or not comp.centre_points:
+            continue
+        centre = comp.centre_points[0].xyz
+        for other in comps:
+            if other is comp or len(other.end_points) < 2:
+                continue
+            a, b = other.end_points[0].xyz, other.end_points[-1].xyz
+            axis = tuple(q - p for p, q in zip(a, b))
+            length = geometry.length(axis)
+            if length <= tol:
+                continue
+            # Distance from the olet centre to this component's axis, and how
+            # far along it the foot of that perpendicular falls.
+            t = sum((centre[i] - a[i]) * axis[i] for i in range(3)) / (length ** 2)
+            if not (-0.01 <= t <= 1.01):
+                continue
+            foot = tuple(a[i] + t * axis[i] for i in range(3))
+            if geometry.dist(centre, foot) > tol * 4:
+                continue
+            out[id(comp)] = (a, b)
+            break
+    return out
+
+
+_RUN_AXIS_CLASSES = {"PIPE", "FLANGE", "VALVE"}
+
+
+def _run_axis_at(comp: Component, at: Vec3, tol: float
+                 ) -> tuple[Vec3, Vec3] | None:
+    """Two points on ``comp``'s centreline through the port ``at``.
+
+    Straight-bodied components hand back their own two ends. A fitting has to
+    say which of its legs the caller is standing on: an elbow's end-to-end
+    chord is the diagonal across the bend, and a tee's is its run whichever
+    port you arrived at, so taking either blindly gives a direction the pipe
+    never goes. Returns None when ``at`` is not on this component, or when
+    the leg through it is too short to give a direction.
+    """
+    cls = classify(comp.type)
+    eps = comp.end_points
+    ends = (eps[0].xyz, eps[-1].xyz) if len(eps) >= 2 else None
+
+    def on_run() -> tuple[Vec3, Vec3] | None:
+        if ends is None or geometry.dist(*ends) <= tol:
+            return None
+        if min(geometry.dist(at, ends[0]), geometry.dist(at, ends[1])) > tol:
+            return None
+        return ends
+
+    if cls in _RUN_AXIS_CLASSES:
+        return on_run()
+
+    if cls in ("ELBOW", "BEND"):
+        # The leg the caller is on: its weld end out to the corner.
+        if ends is None or not comp.centre_points:
+            return None
+        corner = comp.centre_points[0].xyz
+        for end in ends:
+            if (geometry.dist(at, end) <= tol
+                    and geometry.dist(end, corner) > tol):
+                return (end, corner)
+        return None
+
+    if cls in ("TEE", "CROSS"):
+        run = on_run()
+        if run is not None:
+            return run
+        # Off the branch instead: centre out to the branch port.
+        if not comp.centre_points:
+            return None
+        centre = comp.centre_points[0].xyz
+        for br in (*comp.branch1_points, *comp.branch2_points):
+            if (geometry.dist(at, br.xyz) <= tol
+                    and geometry.dist(centre, br.xyz) > tol):
+                return (centre, br.xyz)
+    return None
+
+
+def _reducer_runs(doc: PcfDocument) -> dict[int, tuple[Vec3, Vec3]]:
+    """For each reducer, the end points of the run it is welded into.
+
+    An eccentric reducer's two weld ends sit on two *different* centrelines,
+    offset across the run by half the difference in outside diameters. The
+    chord between them is therefore tilted off the pipe axis -- and a symbol
+    built on that chord has no edge parallel to the pipeline, which is the
+    one thing an eccentric reducer has to show. So the axis is taken from a
+    neighbour instead.
+
+    Returns the neighbour's own end points, like ``_olet_header_points``, so
+    the caller can project both: the direction between two projections is
+    exactly parallel to the line drawn on the sheet, which a direction
+    sampled in model space is not once the not-to-scale warp has had its way.
+
+    Reducers weld straight onto elbows and tees often enough that those count
+    too, via ``_run_axis_at`` -- but on the leg the reducer is actually on,
+    never the fitting's end-to-end chord. The neighbour on the *large* end is
+    preferred, since the body is drawn from that end, but either does: both
+    runs are parallel.
+    """
+    comps = doc.real_components()
+    tol = geometry.model_tolerance(doc)
+    out: dict[int, tuple[Vec3, Vec3]] = {}
+    for comp in comps:
+        if classify(comp.type) != "REDUCER" or len(comp.end_points) < 2:
+            continue
+        first, last = comp.end_points[0], comp.end_points[-1]
+        large_first = (first.bore or 0.0) >= (last.bore or 0.0)
+        ordered = (first, last) if large_first else (last, first)
+        for want in ordered:            # large end first
+            hit = next((run for other in comps
+                        if other is not comp
+                        and (run := _run_axis_at(other, want.xyz, tol))), None)
+            if hit is not None:
+                out[id(comp)] = hit
+                break
+    return out
+
+
+def _eccentric_offset_pairs(doc: PcfDocument,
+                            runs: dict[int, tuple[Vec3, Vec3]],
+                            ) -> list[set[tuple[float, float]]]:
+    """Coordinate-value pairs the not-to-scale warp must leave alone.
+
+    An eccentric reducer's two weld ends are on centrelines offset across the
+    run by half the difference in outside diameters -- half an inch to an
+    inch on the sizes these drawings carry. That is fitting geometry, not a
+    leg of pipe, and the warp has no business stretching it to its minimum
+    visible span: doing so bends the pipeline by seven times the real offset
+    at every reducer, and leaves the reducer symbol unable to show the flat
+    side that the offset *is*.
+
+    Returns one set per axis of ``(lo, hi)`` **intervals**, rounded to match
+    the warp's own quantisation. Every gap inside such an interval is left at
+    true proportion, not merely a gap that spans it exactly. The old
+    exact-pair rule failed on any sheet where something else sat at a
+    coordinate between the reducer's two ends -- the rest of the spool
+    usually does, since the reducer straddles the run centreline -- and on
+    those sheets the offset was inflated to two full ``nts_min_mm`` steps.
+    That is what tore the reducer symbol off the small side of its own run.
+    An interval is only ever the width of one fitting's eccentricity, so
+    nothing a fabricator needs to see can hide inside it.
+    """
+    keep: list[set[tuple[float, float]]] = [set(), set(), set()]
+    for comp in doc.real_components():
+        if classify(comp.type) != "REDUCER" or len(comp.end_points) < 2:
+            continue
+        if "ECCENTRIC" not in comp.type.upper():
+            continue
+        run = runs.get(id(comp))
+        if run is None:
+            continue
+        first, last = comp.end_points[0], comp.end_points[-1]
+        d = tuple(b - a for a, b in zip(first.xyz, last.xyz))
+        u = geometry.normalize(tuple(q - p for p, q in zip(run[0], run[1])))
+        axial = geometry.dot(d, u)
+        across = tuple(d[i] - axial * u[i] for i in range(3))
+        for ax in range(3):
+            if abs(across[ax]) <= 1e-9:
+                continue
+            lo, hi = sorted((round(first.xyz[ax], 6), round(last.xyz[ax], 6)))
+            if lo != hi:
+                keep[ax].add((lo, hi))
+    return keep
+
+
+def _olet_branch_connected(doc: PcfDocument) -> set[int]:
+    """Ids of olets whose outlet actually has something connected to it.
+
+    An olet record always carries a BRANCH1-POINT, whether or not the branch
+    was ever piped: it says where the outlet *faces*, not that anything is on
+    it. Running the branch centreline out to that point unconditionally
+    litters the sheet with long bare stubs leaving fittings that, on this
+    spool, are spare or capped -- and a fabricator reads a centreline as
+    "pipe continues here".
+
+    "Connected" is any connection point of another real component landing on
+    the olet's branch point, using the same tolerance as the connectivity
+    graph. Components on *other* sheets do not count: this is a per-sheet
+    document, and if the branch is piped elsewhere the stub is not this
+    drawing's to show.
+    """
+    comps = doc.real_components()
+    olets = [c for c in comps
+             if classify(c.type) == "OLET" and c.branch1_points]
+    if not olets:
+        return set()
+    tol = geometry.model_tolerance(doc)
+    out: set[int] = set()
+    for comp in olets:
+        branch = comp.branch1_points[0].xyz
+        for other in comps:
+            if other is comp:
+                continue
+            if any(geometry.dist(branch, pt.xyz) <= tol
+                   for pt in other.connection_points()):
+                out.add(id(comp))
+                break
+    return out
+
+
+def _flange_faces(doc: PcfDocument) -> dict[int, Vec3]:
+    """Gasket-face point of every flange, keyed by component identity.
+
+    Resolved once for the whole document because it needs the connectivity
+    graph, which the per-component symbol pass has no business rebuilding.
+    """
+    comps = doc.real_components()
+    tol = geometry.model_tolerance(doc)
+    graph = geometry.ConnectivityGraph(comps, tol)
+    faces: dict[int, Vec3] = {}
+    for idx, comp in enumerate(comps):
+        if not looks_like_flange(comp.type, comp.description, comp.skey):
+            continue
+        face = flange_face(comp, comps, graph, idx, tol)
+        if face is not None:
+            faces[id(comp)] = face
+    return faces
+
+
 def _draw_component(canvas: _Canvas, proj: Projector, comp: Component,
-                    doc: PcfDocument) -> Vec2 | None:
+                    doc: PcfDocument,
+                    flange_face_pts: dict[int, Vec3] | None = None,
+                    flange_bar_mm: float = 2 * DEFAULT_OFFSET_MM,
+                    olet_header_pts: dict[int, Vec3] | None = None,
+                    olet_branch_connected: set[int] | None = None,
+                    reducer_runs: dict[int, tuple[Vec3, Vec3]] | None = None,
+                    ) -> Vec2 | None:
     cls = classify(comp.type)
     eps = [proj.page(p.xyz) for p in comp.end_points]
     cps = [proj.page(p.xyz) for p in comp.centre_points]
@@ -624,6 +1682,17 @@ def _draw_component(canvas: _Canvas, proj: Projector, comp: Component,
     b2s = [proj.page(p.xyz) for p in comp.branch2_points]
     cos = [proj.page(p.xyz) for p in comp.co_ords]
     pps = [proj.page(p.xyz) for p in comp.port_points]
+
+    # Flanges arrive misclassified often enough (weld-neck flanges exported
+    # as COUPLING records) that the symbol dispatch trusts the description
+    # too, not just the record type. Material accounting still uses
+    # classify() alone, so the BOM is untouched by this.
+    face_pt = (flange_face_pts or {}).get(id(comp))
+    if face_pt is not None and len(eps) >= 2:
+        face = proj.page(face_pt)
+        face_first = _v2_len(_v2_sub(face, eps[0])) <= _v2_len(_v2_sub(face, eps[1]))
+        _draw_flange(canvas, proj, eps[0], eps[1], comp, face_first, flange_bar_mm)
+        return _v2_mid(eps[0], eps[1])
 
     if cls == "PIPE":
         if len(eps) >= 2:
@@ -656,9 +1725,12 @@ def _draw_component(canvas: _Canvas, proj: Projector, comp: Component,
         centre = cps[0] if cps else (eps[0] if eps else None)
         branch = b1s[0] if b1s else (eps[1] if len(eps) > 1 else None)
         if centre is not None and branch is not None:
-            canvas.line(centre, branch, width=0.55)
-            canvas.circle(centre, 0.8, width=0.3)
-            return _v2_mid(centre, branch)
+            run = (olet_header_pts or {}).get(id(comp))
+            header = (_v2_sub(proj.page(run[1]), proj.page(run[0]))
+                      if run else None)
+            connected = (olet_branch_connected is None
+                         or id(comp) in olet_branch_connected)
+            return _draw_olet(canvas, proj, centre, branch, header, connected)
         if centre is not None:
             canvas.circle(centre, 0.8, width=0.3)
             return centre
@@ -670,16 +1742,19 @@ def _draw_component(canvas: _Canvas, proj: Projector, comp: Component,
             return mid
 
     elif cls == "FLANGE":
+        # Only reached when the face could not be resolved (a single-ended
+        # or point-only flange record).
         if len(eps) >= 2:
-            _draw_flange(canvas, eps[0], eps[1], comp)
+            _draw_flange(canvas, proj, eps[0], eps[1], comp, True, flange_bar_mm)
             return _v2_mid(eps[0], eps[1])
         if len(eps) == 1:
-            _draw_bar(canvas, eps[0], (1.0, 0.0), 1.8)
+            _draw_bar(canvas, eps[0], (1.0, 0.0), flange_bar_mm / 2, width=0.6)
             return eps[0]
 
     elif cls == "REDUCER":
         if len(eps) >= 2:
-            _draw_reducer(canvas, proj, comp, eps)
+            _draw_reducer(canvas, proj, comp, eps,
+                          (reducer_runs or {}).get(id(comp)))
             if b1s:
                 canvas.line(_v2_mid(eps[0], eps[1]), b1s[0], width=0.55)
             return _v2_mid(eps[0], eps[1])
@@ -699,10 +1774,22 @@ def _draw_component(canvas: _Canvas, proj: Projector, comp: Component,
 
     elif cls == "COUPLING":
         if len(eps) >= 2:
-            span = _v2_len(_v2_sub(eps[1], eps[0]))
-            desc = (comp.description or "").lower()
-            if "weld" in desc and span < 3.0:
-                return None  # weld couplings surface through weld derivation
+            # Measure the gap in the MODEL, not on the page. This used to test
+            # the projected page span, which the not-to-scale warp exists to
+            # inflate: a 1/16" shop-weld gap got stretched past the 3 mm
+            # threshold, so the coupling escaped suppression and stamped its
+            # body line and bar across the weld dot -- the "line on top of a
+            # weld dot" that made every weld read the same.
+            gap_in = (comp.end_points[0].distance_to(comp.end_points[1])
+                      * coord_to_inch_factor(doc.units_coords))
+            if gap_in <= GAP_COUPLING_MAX_INCHES and is_weld_coupling(
+                    comp.type, comp.description, comp.skey):
+                # Weld couplings surface through weld derivation, not as a
+                # symbol -- but the run still has to read as continuous. The
+                # warp can stretch a 1/16" gap to most of a centimetre, and
+                # leaving it unstroked breaks the centreline at every weld.
+                canvas.line(eps[0], eps[1], width=0.55)
+                return None
             axis = _v2_norm(_v2_sub(eps[1], eps[0]))
             mid = _v2_mid(eps[0], eps[1])
             canvas.line(eps[0], eps[1], width=0.9)
@@ -742,14 +1829,11 @@ def _draw_component(canvas: _Canvas, proj: Projector, comp: Component,
             return _v2_mid(eps[0], eps[1])
 
     elif cls == "CONNECTION":
-        if cos:
-            # Continuation flag: small open triangle + reference text.
-            at = cos[0]
-            canvas.circle(at, 1.1, width=0.25)
-            ref = comp.get("PIPELINE-REFERENCE") or comp.get("CONNECTION-REFERENCE") or ""
-            tail = comp.type.replace("END-CONNECTION-", "").replace("END-POSITION-", "")
-            label = f"CONT. {ref}".strip() if ref else tail
-            canvas.text((at[0], at[1] - 2.0), label, size=5.0)
+        # Nothing: the continuation pass owns these points. It has to, because
+        # what belongs on the sheet is the name of the NEXT DRAWING, and this
+        # record knows only which pipeline carries on -- which is a different
+        # thing as soon as a sheet holds more than one spool. (Unreachable
+        # from render_pdf, whose component list is real_components().)
         return None
 
     elif cls == "MESSAGE":
@@ -758,6 +1842,14 @@ def _draw_component(canvas: _Canvas, proj: Projector, comp: Component,
             if message:
                 canvas.text(cos[0], message, size=5.5)
         return None
+
+    elif cls == "WELD":
+        # The weld pass draws the joint symbol. Stroking the record's own
+        # body here as well put a stray line under every weld dot, which is
+        # what made socket welds read as "a line on top of a dot".
+        if len(eps) >= 2:
+            return _v2_mid(eps[0], eps[1])
+        return eps[0] if eps else (cos[0] if cos else None)
 
     else:
         if len(eps) >= 2:
@@ -781,17 +1873,95 @@ def _draw_bar(canvas: _Canvas, centre: Vec2, axis: Vec2, half_len: float,
     canvas.line(a, b, width=width)
 
 
-def _draw_flange(canvas: _Canvas, e0: Vec2, e1: Vec2, comp: Component) -> None:
-    axis = _v2_norm(_v2_sub(e1, e0))
-    canvas.line(e0, e1, width=0.55)
-    half = 1.8
+# How much better one candidate axis must score to beat the fixed preference
+# order. See _iso_cross_dir -- this is a tie band, not a float epsilon.
+_ISO_CROSS_TIE_BAND = 1e-3
+
+
+def _iso_cross_dir(proj: Projector, run: Vec2) -> Vec2:
+    """A projected world axis to draw across ``run``, on an isometric plane.
+
+    Screen-perpendicular bars read as flat marks pasted onto an isometric
+    picture. Choosing the world axis most nearly perpendicular to the run
+    instead puts the bar on an iso plane at 30 degrees, the way a flange is
+    drawn by hand. Elevation is tried first so a flange on any horizontal
+    run draws as an upright bar, which is the conventional reading; ties
+    after that resolve in a fixed order, so the sheet is deterministic.
+
+    The tie band has to be **wide**. Whenever a run lies along one iso axis
+    -- the common case, not a corner case -- the other two are both exactly
+    30 degrees off perpendicular and score identically, so the winner is
+    decided entirely by the tie-break. At the old 1e-6 the two halves of a
+    bolted flange pair, whose runs point at each other and differ only by
+    accumulated projection noise, scored 0.866010 against 0.866041 and chose
+    *different* axes: the two face bars came out 60 degrees apart and drew a
+    great X across the joint. Real distinctions here are 0.866 against 0.5 or
+    0, so a band of 1e-3 cannot merge two axes that are genuinely different.
+    """
+    dirs = _axis_screen_dirs(proj)
+    best, best_score = None, 0.0
+    for d in (dirs[2], dirs[0], dirs[1]):
+        score = abs(d[0] * run[1] - d[1] * run[0])   # |cross| = perpendicularity
+        if score > best_score + _ISO_CROSS_TIE_BAND:
+            best, best_score = d, score
+    if best is None:
+        return _v2_perp(run)
+    return best
+
+
+# How far back from the gasket face the black face bar stands, in page mm.
+# Two flanges bolted together are coincident in the model, so their bars
+# landed on the same point and the joint drew as a *single* bar -- one
+# flange, not two faces with a gasket between them. Setting each bar back by
+# this much opens a black | white | black gap that reads as the gasket.
+_FLANGE_GASKET_GAP_MM = 0.55
+
+
+def _draw_flange(canvas: _Canvas, proj: Projector, e0: Vec2, e1: Vec2,
+                 comp: Component, face_first: bool, bar_mm: float) -> None:
+    """Flange body plus one long iso-plane bar just behind the gasket face.
+
+    The bar goes on the *flanged* end only -- the welded end is just a butt
+    weld like any other and is already marked by its weld dot. It is drawn
+    about twice the length of a standard dimension offset so a flanged
+    connection is unmistakable at a glance on a full sheet.
+
+    The body stops ``_FLANGE_GASKET_GAP_MM`` short of the face and the bar
+    stands there, with a white knockout painted across the face itself. On a
+    bolted pair -- where both faces are the same point -- that draws two black
+    bars a millimetre apart with clear white between them, which is how a
+    fabricator reads a gasketed joint. The knockout is unrecorded, so it never
+    enters the collision geometry that label placement scores against, and it
+    is narrower than the setback so it cannot eat the other half's bar.
+    """
+    face, back = (e0, e1) if face_first else (e1, e0)
+    run = _v2_norm(_v2_sub(face, back))
+    if run == (0.0, 0.0):
+        run = (1.0, 0.0)
+    # A flange drawn shorter than the gap itself keeps its full body: better
+    # a joint with no gasket gap than a flange with no body.
+    gap = (_FLANGE_GASKET_GAP_MM
+           if _v2_len(_v2_sub(face, back)) > 3 * _FLANGE_GASKET_GAP_MM else 0.0)
+    bar_at = _v2_sub(face, _v2_scale(run, gap))
+    canvas.line(back, bar_at, width=0.55)
+    across = _iso_cross_dir(proj, run)
+    half = bar_mm / 2
     if is_slip_on_flange(comp.description):
-        half = 2.4
-    # One bar per face; blind flanges get a solid double bar.
-    _draw_bar(canvas, e0, axis, half)
-    _draw_bar(canvas, e1, axis, half)
-    if "BLIND" in comp.type.upper():
-        _draw_bar(canvas, _v2_mid(e0, e1), axis, half, width=0.9)
+        half *= 1.15
+    # Knock the joint clear first, so a neighbour drawn earlier through this
+    # point cannot fill the gasket gap in.
+    with canvas.pdf.local_context():
+        canvas.pdf.set_draw_color(255, 255, 255)
+        canvas.line(_v2_add(face, _v2_scale(across, half)),
+                    _v2_add(face, _v2_scale(across, -half)),
+                    width=_FLANGE_GASKET_GAP_MM * 0.9, record=False)
+    a = _v2_add(bar_at, _v2_scale(across, half))
+    b = _v2_add(bar_at, _v2_scale(across, -half))
+    canvas.line(a, b, width=0.6)
+    if "BLIND" in comp.type.upper() or "blind" in (comp.description or "").lower():
+        # Blind: nothing passes, so double the face bar.
+        offset = _v2_scale(run, -0.9)
+        canvas.line(_v2_add(a, offset), _v2_add(b, offset), width=0.6)
 
 
 def _draw_valve(canvas: _Canvas, eps: list[Vec2], mid: Vec2, comp: Component) -> None:
@@ -829,38 +1999,130 @@ def _draw_valve(canvas: _Canvas, eps: list[Vec2], mid: Vec2, comp: Component) ->
         canvas.text((mid[0], mid[1] - 2.4), "PSV", size=5.0)
 
 
+_FLAT_DIRECTIONS: dict[str, Vec3] = {
+    "UP": (0, 0, 1), "DOWN": (0, 0, -1),
+    "NORTH": (0, 1, 0), "SOUTH": (0, -1, 0),
+    "EAST": (1, 0, 0), "WEST": (-1, 0, 0),
+}
+
+
+def _reducer_flat_offset(comp: Component, big: Point, small: Point,
+                         run: tuple[Vec3, Vec3] | None) -> Vec3:
+    """Which way the flat of an eccentric reducer faces, in model space.
+
+    Measured, not taken on trust: the small end's centreline is offset across
+    the run *towards the flat*, by half the difference in outside diameters.
+    The two sizes and the two centrelines are the whole rule, so it is read
+    off the geometry rather than from FLAT-DIRECTION -- which only ever names
+    a world axis, so it cannot describe a rolled run, and is missing from
+    plenty of exports.
+
+    FLAT-DIRECTION remains the fallback, for exports that put both weld ends
+    on one centreline and leave the eccentricity implied.
+    """
+    if run is not None:
+        d = tuple(s - b for b, s in zip(big.xyz, small.xyz))
+        u = geometry.normalize(tuple(q - p for p, q in zip(run[0], run[1])))
+        across = tuple(d[i] - geometry.dot(d, u) * u[i] for i in range(3))
+        # 1% of the chord: a real eccentric offset is inches against a body of
+        # inches, so anything smaller means the export did not model one.
+        if geometry.length(across) > 0.01 * max(geometry.length(d), 1e-9):
+            return across
+    return _FLAT_DIRECTIONS.get((comp.get("FLAT-DIRECTION") or "").upper(),
+                                (0, 0, -1))
+
+
 def _draw_reducer(canvas: _Canvas, proj: Projector, comp: Component,
-                  eps: list[Vec2]) -> None:
+                  eps: list[Vec2], run: tuple[Vec3, Vec3] | None = None) -> None:
+    """Trapezoid spanning the reducer's own two weld ends, on an iso plane.
+
+    **Both ends of the body sit on the reducer's own projected weld points.**
+    The body used to be built out along a neighbour's run axis to a point
+    ``big + axis * reach`` -- the small end dropped onto that axis -- so
+    whenever the small end was genuinely off the axis the symbol's tip landed
+    somewhere the pipeline was not, and the fitting drew as a thin wedge
+    floating clear of the run it reduces. That is the bad assumption: the
+    neighbour's axis says which way the pipeline *points*, and nothing about
+    where this fitting *ends*.
+
+    ``run`` still decides the direction the body is squared to, because the
+    chord between the two ends will not do: on an eccentric it leans across
+    the run by the centreline offset, and end faces square to that chord lean
+    with it -- which is how these came out as rhomboids lying across the pipe.
+
+    The cross direction is a **projected world axis**, the way a flange bar is
+    (`_iso_cross_dir`), never a screen perpendicular. A screen perpendicular
+    lies on no isometric plane, so the fitting read as a flat mark pasted onto
+    the picture. On an eccentric it is the projection of the measured flat
+    direction itself, so a reducer that is flat on the bottom draws with its
+    flat on the elevation plane and its taper on top -- which is the whole
+    thing an eccentric reducer exists to show.
+
+    The flat side is **schematic**, like every other symbol on the sheet: one
+    edge parallel to the run with both ends on it, and the small end hugging
+    it so only the far side slopes. It is not the offset drawn to scale --
+    at true proportion a 1" offset is a third of a millimetre on the page and
+    the fitting would read as concentric. Which side it falls on *is* taken
+    from the model (see ``_reducer_flat_offset``). The centreline offset
+    itself stays at true proportion; ``_eccentric_offset_pairs`` keeps the
+    not-to-scale warp from inflating it into a dog-leg.
+    """
     pts = comp.end_points
-    bore0 = pts[0].bore or 0.0
-    bore1 = pts[1].bore or 0.0
-    large_first = bore0 >= bore1
-    axis = _v2_norm(_v2_sub(eps[1], eps[0]))
-    perp = _v2_perp(axis)
+    large_first = (pts[0].bore or 0.0) >= (pts[-1].bore or 0.0)
+    big_pt, small_pt = (pts[0], pts[-1]) if large_first else (pts[-1], pts[0])
     big, small = (eps[0], eps[1]) if large_first else (eps[1], eps[0])
     half_big, half_small = 1.9, 0.9
 
+    axis = (0.0, 0.0)
+    if run is not None:
+        axis = _v2_norm(_v2_sub(proj.page(run[1]), proj.page(run[0])))
+        if axis != (0.0, 0.0):
+            towards = _v2_sub(small, big)
+            if axis[0] * towards[0] + axis[1] * towards[1] < 0:
+                axis = _v2_scale(axis, -1.0)
+    if axis == (0.0, 0.0):
+        axis = _v2_norm(_v2_sub(small, big))
+    if axis == (0.0, 0.0):
+        return
+
     if "ECCENTRIC" in comp.type.upper():
-        flat_dir = (comp.get("FLAT-DIRECTION") or "").upper()
-        flat_vec: Vec3 = {
-            "UP": (0, 0, 1), "DOWN": (0, 0, -1),
-            "NORTH": (0, 1, 0), "SOUTH": (0, -1, 0),
-            "EAST": (1, 0, 0), "WEST": (-1, 0, 0),
-        }.get(flat_dir, (0, 0, -1))
-        flat_screen = _v2_sub(proj.raw(flat_vec), proj.raw((0, 0, 0)))
-        side = 1.0 if (flat_screen[0] * perp[0] + flat_screen[1] * perp[1]) >= 0 else -1.0
-        flat_big = _v2_add(big, _v2_scale(perp, side * half_big))
-        flat_small = _v2_add(small, _v2_scale(perp, side * half_big))
-        slope_big = _v2_add(big, _v2_scale(perp, -side * half_big))
-        slope_small = _v2_add(small, _v2_scale(perp, -side * half_small * 0.4))
-        canvas.polyline([flat_big, flat_small, slope_small, slope_big, flat_big], width=0.4)
+        offset = _reducer_flat_offset(comp, big_pt, small_pt, run)
+        across = _v2_norm(_v2_sub(proj.raw(offset), proj.raw((0, 0, 0))))
+        step = _step_across(_v2_sub(small, big), axis, across)
+        if across != (0.0, 0.0) and step is not None:
+            # How far the centreline moves across the run *on the page*. The
+            # body has to be at least that deep or the small end falls off
+            # the bottom of it -- which drew the two long edges crossing in a
+            # bowtie. Growing the big end by exactly the step is also what
+            # makes the flat come out parallel to the run: on a real fitting
+            # the offset *is* half the difference in diameters.
+            # `across` already points at the flat, so the flat is always +1.
+            half_big = max(half_big, half_small + max(step, 0.0))
     else:
-        canvas.polyline([
-            _v2_add(big, _v2_scale(perp, half_big)),
-            _v2_add(small, _v2_scale(perp, half_small)),
-            _v2_add(small, _v2_scale(perp, -half_small)),
-            _v2_add(big, _v2_scale(perp, -half_big)),
-        ], width=0.4, close=True)
+        across = _iso_cross_dir(proj, axis)
+
+    if across == (0.0, 0.0):
+        across = _iso_cross_dir(proj, axis)
+
+    canvas.polyline([
+        _v2_add(big, _v2_scale(across, half_big)),
+        _v2_add(small, _v2_scale(across, half_small)),
+        _v2_add(small, _v2_scale(across, -half_small)),
+        _v2_add(big, _v2_scale(across, -half_big)),
+    ], width=0.4, close=True)
+
+
+def _step_across(chord: Vec2, axis: Vec2, across: Vec2) -> float | None:
+    """The ``across`` component of ``chord``, in page mm.
+
+    Solves ``chord = a*axis + b*across`` for ``b``. ``axis`` and ``across``
+    are both projected *world* axes and so are not perpendicular on the page
+    -- a dot product would give the wrong answer.
+    """
+    det = axis[0] * across[1] - axis[1] * across[0]
+    if abs(det) < 1e-6:
+        return None
+    return (axis[0] * chord[1] - axis[1] * chord[0]) / det
 
 
 def _draw_cap(canvas: _Canvas, end: Vec2, axis_into_pipe: Vec2) -> None:
@@ -901,15 +2163,41 @@ def _draw_box_on_axis(canvas: _Canvas, e0: Vec2, e1: Vec2) -> None:
 # collides least with geometry, labels, and earlier dimensions.
 
 _AXIS_VECS: tuple[Vec3, ...] = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
-_DIM_FONT = 6.0
+_DIM_FONT = _SHEET_FONT
 _DIM_CAP = _cap_height_mm(_DIM_FONT)
+
+# Arrowhead: length tip-to-base and half the width across the barbs.
+_ARROW_MM = 1.4
+_ARROW_HALF_MM = 0.45
+# A dimension line has to be at least four arrowheads long before both arrows
+# will fit between its goalposts and still read as a double arrow. Under that
+# the arrows go outside, opposing each other -- style "outside".
+_MIN_ARROWS_INSIDE_MM = 4 * _ARROW_MM
+# Clear space each side of a value that breaks the dimension line.
+_DIM_TEXT_GAP_MM = 0.9
+# How far a leadered value stands off the thing it points at.
+_DIM_LEADER_MM = 4.0
+# How far the arrow tails reach past the goalposts in the "outside" style.
+_OUTSIDE_TAIL_MM = 3.6
+
+# Whether an offset leg counts as "spanned" is decided on the page, not in
+# the model: a leg must draw at least this many mm AND be more than a
+# modelling artifact in the world. Judging it against the model diagonal (as
+# the readability threshold for whole dimensions does) made offset boxes
+# vanish on large spools -- a 3" roll in a 40' line is under 1% of the
+# diagonal, so the box collapsed and the callout degenerated into a single
+# skewed line. Page-space is the honest test, and it accounts for the
+# not-to-scale warp, which stretches exactly those short legs into view.
+_MIN_LEG_MM = 1.5
+_MIN_LEG_INCH = 0.25
 
 
 def _axis_screen_dirs(proj: Projector) -> tuple[Vec2, Vec2, Vec2]:
     """Screen-space unit direction of each world axis (+X, +Y, +Z).
 
-    Constant for a given projector (orientation is fixed after init), so the
-    result is cached on it -- this sits inside the per-candidate planning loop.
+    Constant for a given projector once oriented, so the result is cached on
+    it -- this sits inside the per-candidate planning loop. set_skew() drops
+    the cache, being the one thing that moves the axes after init.
     """
     dirs = getattr(proj, "_axis_dirs_cache", None)
     if dirs is None:
@@ -970,40 +2258,145 @@ def _text_aabb(centre: Vec2, w: float, h: float,
     return (centre[0] - ww / 2, centre[1] - hh / 2, ww, hh)
 
 
+def _iso_text_frame(run: Vec2, offset: Vec2) -> tuple[Vec2, Vec2]:
+    """Baseline and glyph-rise directions for text on a callout's own plane.
+
+    A dimension's plane is spanned by the run it measures and the direction
+    its goalposts are offset along -- both projected world axes -- so text
+    belongs on that plane too, sheared onto it rather than merely rotated to
+    the dimension line's angle. Rotated text keeps its glyphs square to the
+    baseline and reads as a flat label pasted onto an isometric picture.
+
+    Two orientations lie on any plane and only they: ``(along, up)`` and its
+    negation -- anything else mirrors the letters. The one whose baseline
+    reads left to right wins, and a dimension drawn dead vertical reads
+    bottom to top, which is the same rule the trade applies to a plain
+    orthographic vertical dimension.
+    """
+    along = run
+    if run[0] < -1e-9 or (abs(run[0]) <= 1e-9 and run[1] > 0):
+        along = _v2_scale(run, -1.0)
+    up = offset
+    # Positive determinant, i.e. cross(up, along) > 0, is what keeps the
+    # glyphs the right way round rather than mirrored.
+    if up[0] * along[1] - up[1] * along[0] <= 0:
+        up = _v2_scale(offset, -1.0)
+    return along, up
+
+
+def _skew_text_box(baseline: Vec2, width: float, cap: float, along: Vec2,
+                   up: Vec2) -> tuple[float, float, float, float]:
+    """Upright bounding box of text drawn on an isometric plane."""
+    corners = [
+        _v2_add(baseline, _v2_add(_v2_scale(along, du), _v2_scale(up, dv)))
+        for du in (-width / 2, width / 2) for dv in (0.0, cap)
+    ]
+    xs = [p[0] for p in corners]
+    ys = [p[1] for p in corners]
+    return (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+
+
 def _plan_dim_geometry(canvas: _Canvas, a: Vec2, b: Vec2, direction: Vec2,
                        offset_mm: float, text: str) -> dict:
     """Geometry for one dimension pushed off the measured segment along
-    ``direction`` (a projected world-axis unit vector)."""
+    ``direction`` (a projected world-axis unit vector).
+
+    The value is placed in one of the three ways the trade draws it, chosen
+    by how much room the dimension has between its goalposts:
+
+    ``inline``
+        The text **breaks the dimension line** and sits in the gap, arrows
+        pointing outwards at each end. The default whenever the span can
+        carry the text and still leave an arrow's worth of line each side.
+
+    ``leader``
+        The line is drawn full length with both arrows, and the text stands
+        off it with a **leader back to the middle of the double arrow**.
+        Used when breaking the line would leave stubs too short to read as
+        a dimension.
+
+    ``outside``
+        Below four arrowheads of span there is no room for arrows between
+        the goalposts at all, so the two arrows go **outside them, opposing
+        each other**, and the text is leadered off the base of one. This is
+        the standard treatment of a short dimension and it is common on a
+        fabrication iso: nipples, weld gaps and reducer offsets all land
+        here.
+
+    In every case the text lies on the isometric plane the goalposts define
+    (see ``_iso_text_frame``), not flat on the page.
+    """
     off = _v2_scale(direction, offset_mm)
     da, db = _v2_add(a, off), _v2_add(b, off)
     gap, over = _v2_scale(direction, 0.8), _v2_scale(direction, 1.2)
     ext = [(_v2_add(a, gap), _v2_add(da, over)),
            (_v2_add(b, gap), _v2_add(db, over))]
     axis = _v2_norm(_v2_sub(db, da))
-    angle = math.degrees(math.atan2(-(db[1] - da[1]), db[0] - da[0]))
-    if angle > 90 or angle < -90:
-        angle += 180
-    label_pos = _v2_add(_v2_mid(da, db), _v2_scale(direction, 2.2))
+    span = _v2_len(_v2_sub(db, da))
+    mid = _v2_mid(da, db)
+    back = _v2_scale(axis, -1.0)
+    along, up = _iso_text_frame(axis, direction)
     canvas.pdf.set_font("Helvetica", size=_DIM_FONT)
     tw = canvas.pdf.get_string_width(text)
-    text_box = _text_aabb((label_pos[0], label_pos[1] - _DIM_CAP / 2),
-                          tw, _DIM_CAP, angle)
-    return {"da": da, "db": db, "axis": axis, "ext": ext, "angle": angle,
-            "label_pos": label_pos, "text": text, "text_box": text_box,
+    stand_off = _v2_scale(direction, _DIM_LEADER_MM + _DIM_CAP / 2)
+
+    leader: Vec2 | None = None
+    if span < _MIN_ARROWS_INSIDE_MM:
+        style = "outside"
+        tail_a = _v2_add(da, _v2_scale(back, _OUTSIDE_TAIL_MM))
+        tail_b = _v2_add(db, _v2_scale(axis, _OUTSIDE_TAIL_MM))
+        segs = [(tail_a, da), (db, tail_b)]
+        if span > 0.25:
+            segs.append((da, db))
+        arrows = [(da, back), (db, axis)]
+        leader = tail_a
+        centre = _v2_add(tail_a, stand_off)
+    elif span >= tw + 2 * (_ARROW_MM * 1.6 + _DIM_TEXT_GAP_MM):
+        style = "inline"
+        half = _v2_scale(axis, tw / 2 + _DIM_TEXT_GAP_MM)
+        segs = [(da, _v2_sub(mid, half)), (_v2_add(mid, half), db)]
+        arrows = [(da, axis), (db, back)]
+        centre = mid
+    else:
+        style = "leader"
+        segs = [(da, db)]
+        arrows = [(da, axis), (db, back)]
+        leader = mid
+        centre = _v2_add(mid, stand_off)
+
+    baseline = _v2_sub(centre, _v2_scale(up, _DIM_CAP / 2))
+    text_box = _skew_text_box(baseline, tw, _DIM_CAP, along, up)
+    return {"da": da, "db": db, "axis": axis, "ext": ext, "style": style,
+            "segs": segs, "arrows": arrows, "leader": leader,
+            "text_centre": centre, "baseline": baseline, "along": along,
+            "up": up, "text": text, "text_box": text_box,
             "direction": direction}
+
+
+def _dim_leader_edge(geom: dict) -> Vec2 | None:
+    """Where a leadered dimension's line leaves its text box."""
+    if geom["leader"] is None:
+        return None
+    _bx, _by, bw, bh = geom["text_box"]
+    return _box_edge_toward(geom["text_centre"], geom["leader"],
+                            bw + 0.8, bh + 0.8)
 
 
 def _score_dim_geometry(canvas: _Canvas, geom: dict, away: Vec2) -> float:
     """Collision cost of a candidate placement (lower is better)."""
     score = 0.0
+    edge = _dim_leader_edge(geom)
     for seg in canvas.segments:
-        if _segs_cross(geom["da"], geom["db"], seg[0], seg[1]):
-            score += 3.0
+        for p, q in geom["segs"]:
+            if _segs_cross(p, q, seg[0], seg[1]):
+                score += 3.0
         if _seg_hits_box(seg[0], seg[1], geom["text_box"]):
             score += 2.0
         for e in geom["ext"]:
             if _segs_cross(e[0], e[1], seg[0], seg[1]):
                 score += 1.0
+        if edge is not None and _segs_cross(edge, geom["leader"], seg[0], seg[1]):
+            score += 1.0
     for box in canvas.label_boxes:
         if _boxes_overlap(geom["text_box"], box, 0.3):
             score += 5.0
@@ -1053,30 +2446,164 @@ def _plan_best_dim(canvas: _Canvas, proj: Projector, p3a: Vec3, p3b: Vec3,
 def _render_dim(canvas: _Canvas, geom: dict) -> None:
     for e in geom["ext"]:
         canvas.line(e[0], e[1], width=0.15, record=False)
-    canvas.line(geom["da"], geom["db"], width=0.2)  # recorded: later dims avoid it
-    _draw_arrowhead(canvas, geom["da"], geom["axis"])
-    _draw_arrowhead(canvas, geom["db"], _v2_scale(geom["axis"], -1.0))
-    canvas.text(geom["label_pos"], geom["text"], size=_DIM_FONT, angle=geom["angle"])
+    for p, q in geom["segs"]:
+        canvas.line(p, q, width=0.2)  # recorded: later dims avoid it
+    for tip, direction in geom["arrows"]:
+        _draw_arrowhead(canvas, tip, direction)
+    edge = _dim_leader_edge(geom)
+    if edge is not None and _v2_len(_v2_sub(geom["leader"], edge)) > 0.6:
+        canvas.line(edge, geom["leader"], width=0.15, record=False)
+    canvas.iso_text(geom["baseline"], geom["text"], _DIM_FONT,
+                    geom["along"], geom["up"])
     canvas.label_boxes.append(geom["text_box"])
 
 
+def _span_axes(proj: Projector, p_from: Vec3, delta: Vec3,
+               inch_factor: float) -> list[int]:
+    """World axes this dimension genuinely travels along.
+
+    An axis counts when its leg is both a real distance in the model (past
+    the modelled-root-gap floor) and long enough on the page to be drawn and
+    labelled. The page test uses the projector as-is, so the not-to-scale
+    warp is included -- it stretches short legs to at least nts_min_mm, which
+    is exactly when an offset box becomes worth drawing.
+    """
+    base = proj.page(p_from)
+    axes: list[int] = []
+    for i in range(3):
+        if abs(delta[i]) * inch_factor < _MIN_LEG_INCH:
+            continue
+        leg_end = list(p_from)
+        leg_end[i] += delta[i]
+        if _v2_len(_v2_sub(proj.page(tuple(leg_end)), base)) >= _MIN_LEG_MM:
+            axes.append(i)
+    return axes
+
+
+_OLET_HALF_MM = 1.9     # along the header: half the fitting's footprint
+_OLET_RISE_MM = 1.7     # along the branch: how far it stands off the header
+_OLET_BASE_MM = 0.9     # clearance from the header centreline (the weld dot)
+
+
+def _draw_olet(canvas: _Canvas, proj: Projector, centre: Vec2, branch: Vec2,
+               header: Vec2 | None, branch_connected: bool = True) -> Vec2:
+    """A weldolet/sockolet/thredolet: a boss sitting on the header.
+
+    Drawn as a rectangle **tangent to the pipeline** -- long edges parallel
+    to the header run, standing off it towards the branch -- which on an
+    isometric comes out as a skewed parallelogram. The branch centreline
+    starts at the fitting's outer face, not at the header centreline, so the
+    olet reads as a fitting welded onto the pipe rather than as a bare stub.
+
+    ``branch_connected`` says whether anything is actually piped off the
+    outlet (see ``_olet_branch_connected``). When nothing is, the boss is
+    drawn on its own and the centreline is suppressed: the branch point still
+    orients the fitting, but a centreline reaching out to it would promise a
+    run that this spool does not have.
+
+    Previously this was a 0.55 mm stub line plus a 0.8 mm open circle at the
+    root -- and the weld pass stamps a 0.9 mm *filled* dot at that same
+    point, so the circle was completely buried and the sheet showed nothing
+    but a centreline leaving a dot.
+
+    ``header`` is the page-space vector of the run the olet sits on. Without
+    it (nothing found under the centre) we fall back to the iso axis most
+    square to the branch, which is the header direction whenever the branch
+    is perpendicular to the run -- the normal case.
+    """
+    out = _v2_norm(_v2_sub(branch, centre))
+    if out == (0.0, 0.0):
+        canvas.circle(centre, 0.8, width=0.3)
+        return centre
+    along = _v2_norm(header) if header else (0.0, 0.0)
+    if along == (0.0, 0.0):
+        along = _iso_cross_dir(proj, out)
+
+    # Stand the boss clear of the weld dot at its root: the weld pass stamps
+    # a 0.9 mm filled dot on the header centreline here, and a box sharing
+    # that edge is half swallowed by it.
+    base = _v2_add(centre, _v2_scale(out, _OLET_BASE_MM))
+    half = _v2_scale(along, _OLET_HALF_MM)
+    rise = _v2_scale(out, _OLET_RISE_MM)
+    root_a, root_b = _v2_add(base, half), _v2_sub(base, half)
+    top_a, top_b = _v2_add(root_a, rise), _v2_add(root_b, rise)
+    canvas.polyline([root_a, top_a, top_b, root_b], width=0.45, close=True)
+    # Branch leaves the outer face of the fitting -- but only if there is a
+    # branch to leave for.
+    face = _v2_add(base, rise)
+    if branch_connected:
+        canvas.line(face, branch, width=0.55)
+    return face
+
+
+_SW_SPINE_MM = 2.6      # across the run: the socket shoulder
+_SW_ARM_MM = 1.3        # along the run: the socket depth
+
+
+def _draw_weld_symbol(canvas: _Canvas, proj: Projector, weld: Weld,
+                      dot: Vec2) -> None:
+    """The symbol for one weld, chosen by joint type.
+
+    A butt weld is a filled dot -- the whole joint is the circumference, and
+    that is what a fabricator expects. A **socket** weld is not: the pipe,
+    nipple or swage is inserted into a socket and filleted at the shoulder,
+    and the convention is a square bracket sitting at the joint, opening
+    towards the inserted member. Everything used to draw as the same dot, so
+    the two joint types were indistinguishable on the sheet even though the
+    weld table counted them separately.
+
+    Drawn with ``record=False``: weld symbols are small and sit on the run,
+    and letting them into ``canvas.segments`` would start perturbing
+    dimension placement on drawings that are otherwise unchanged.
+    """
+    if weld.joint != "SW" or weld.insert_toward is None:
+        canvas.dot(dot, r=0.9)
+        return
+
+    # Along-run direction, measured on the page so the NTS warp and skew are
+    # already baked in, pointing at the member that goes into the socket.
+    along = _v2_norm(_v2_sub(proj.page(weld.insert_toward), dot))
+    if along == (0.0, 0.0):
+        canvas.dot(dot, r=0.9)
+        return
+    across = _iso_cross_dir(proj, along)
+    half = _SW_SPINE_MM / 2
+    spine_a = _v2_add(dot, _v2_scale(across, half))
+    spine_b = _v2_add(dot, _v2_scale(across, -half))
+    arm = _v2_scale(along, _SW_ARM_MM)
+    canvas.polyline([_v2_add(spine_a, arm), spine_a, spine_b,
+                     _v2_add(spine_b, arm)], width=0.5, record=False)
+
+
 def _draw_dimension(canvas: _Canvas, proj: Projector, dim: Dimension,
-                    units_coords: str, draw_centre: Vec2, min_leg: float) -> None:
+                    units_coords: str, draw_centre: Vec2) -> bool:
+    """Draw one dimension. False when it was inferred but could not be drawn.
+
+    A dropped dimension used to be a bare `return`. It still went into
+    `RenderResult.dimensions` and still got written to the sidecar with a
+    real value, so the only evidence that a number was missing from the sheet
+    was noticing the gap by eye. The caller now turns a False into a warning.
+    """
     delta = tuple(t - f for f, t in zip(dim.p_from, dim.p_to))
-    span_axes = [i for i in range(3) if abs(delta[i]) >= min_leg]
+    span_axes = _span_axes(proj, dim.p_from, delta,
+                           coord_to_inch_factor(units_coords))
+    if not span_axes:
+        return False  # nothing measurable at this scale
     # Magnitude only: the side is chosen by collision scoring, and an
     # explicit sidecar offset_mm of 0 (flush on the run) is honoured.
     offset_mm = abs(dim.offset_mm)
     if len(span_axes) >= 2 and not dim.text:
         _draw_offset_box(canvas, proj, dim, delta, span_axes,
                          units_coords, draw_centre, offset_mm)
-        return
-    # Axis-aligned (or overridden-text / sub-readable) segment: one dimension.
+        return True
+    # Axis-aligned (or overridden-text) segment: one dimension.
     geom, _ = _plan_best_dim(canvas, proj, dim.p_from, dim.p_to,
                              dim.computed_text(units_coords),
                              offset_mm, span_axes, draw_centre)
-    if geom is not None:
-        _render_dim(canvas, geom)
+    if geom is None:
+        return False   # both ends project to the same page point
+    _render_dim(canvas, geom)
+    return True
 
 
 def _offset_box_corners(p_from: Vec3, delta: Vec3,
@@ -1105,14 +2632,24 @@ def _draw_offset_box(canvas: _Canvas, proj: Projector, dim: Dimension,
                      delta: Vec3, axes: list[int], units_coords: str,
                      draw_centre: Vec2, offset_mm: float) -> None:
     """Skew dimension: dashed offset rectangle (2 axes) or cuboid (3 axes),
-    dimensioning each axis-aligned leg of the least-collision corner path."""
+    dimensioning each axis-aligned leg of the least-collision corner path.
+
+    The box is the whole point of the callout -- it is what tells a fitter
+    the run rolls -- so it is drawn before anything can fail, and every leg
+    of the winning corner path is dimensioned even if one of them ends up
+    crowded. ``axes`` has already been vetted for page-visible length, so
+    no edge here is a hairline.
+    """
     corners = _offset_box_corners(dim.p_from, delta, axes)
     for e3a, e3b in _offset_box_edges(corners):
         a, b = proj.page(e3a), proj.page(e3b)
-        if _v2_len(_v2_sub(b, a)) > 0.6:
-            canvas.dashed(a, b, width=0.18, record=True)
+        if _v2_len(_v2_sub(b, a)) > 0.4:
+            canvas.dashed(a, b, width=0.22, dash=1.4, record=True)
 
     inch = coord_to_inch_factor(units_coords)
+
+    def leg_text(ax: int) -> str:
+        return format_feet_inches(abs(delta[ax]) * inch)
 
     best_order: tuple[int, ...] | None = None
     best_cost = 0.0
@@ -1120,8 +2657,7 @@ def _draw_offset_box(canvas: _Canvas, proj: Projector, dim: Dimension,
         cost, applied, prev = 0.0, frozenset(), dim.p_from
         for ax in order:
             nxt = corners[applied | {ax}]
-            text = format_feet_inches(abs(delta[ax]) * inch)
-            _, leg_score = _plan_best_dim(canvas, proj, prev, nxt, text,
+            _, leg_score = _plan_best_dim(canvas, proj, prev, nxt, leg_text(ax),
                                           offset_mm, [ax], draw_centre)
             cost += leg_score
             applied, prev = applied | {ax}, nxt
@@ -1133,8 +2669,7 @@ def _draw_offset_box(canvas: _Canvas, proj: Projector, dim: Dimension,
     applied, prev = frozenset(), dim.p_from
     for ax in best_order or ():
         nxt = corners[applied | {ax}]
-        text = format_feet_inches(abs(delta[ax]) * inch)
-        geom, _ = _plan_best_dim(canvas, proj, prev, nxt, text,
+        geom, _ = _plan_best_dim(canvas, proj, prev, nxt, leg_text(ax),
                                  offset_mm, [ax], draw_centre)
         if geom is not None:
             _render_dim(canvas, geom)
@@ -1142,10 +2677,12 @@ def _draw_offset_box(canvas: _Canvas, proj: Projector, dim: Dimension,
 
 
 def _draw_arrowhead(canvas: _Canvas, tip: Vec2, direction: Vec2) -> None:
+    """An arrowhead at ``tip`` whose barbs run back along ``direction``."""
     perp = _v2_perp(direction)
-    base = _v2_add(tip, _v2_scale(direction, 1.4))
+    base = _v2_add(tip, _v2_scale(direction, _ARROW_MM))
     canvas.polyline([
-        _v2_add(base, _v2_scale(perp, 0.45)), tip, _v2_add(base, _v2_scale(perp, -0.45)),
+        _v2_add(base, _v2_scale(perp, _ARROW_HALF_MM)), tip,
+        _v2_add(base, _v2_scale(perp, -_ARROW_HALF_MM)),
     ], width=0.2, record=False)
 
 
@@ -1153,8 +2690,16 @@ def _draw_arrowhead(canvas: _Canvas, tip: Vec2, direction: Vec2) -> None:
 # BOM / tables / furniture
 
 
+def _bom_class(comp: Component) -> str:
+    """Material class for accounting: the record type, except that a flange
+    shipped as a COUPLING/OTHER record is counted as the flange it is."""
+    if looks_like_flange(comp.type, comp.description, comp.skey):
+        return "FLANGE"
+    return classify(comp.type)
+
+
 def _bom_key(comp: Component) -> tuple:
-    return (classify(comp.type), comp.item_code or "?",
+    return (_bom_class(comp), comp.item_code or "?",
             (comp.description or "").strip().lower())
 
 
@@ -1164,12 +2709,16 @@ def _build_bom(doc: PcfDocument, comps: list[tuple[Component, str]]) -> dict:
     rows: dict[tuple, dict] = {}
     order = 0
     for idx, (comp, _ref) in enumerate(comps):
-        cls = classify(comp.type)
+        cls = _bom_class(comp)
         if cls in ("CONNECTION", "MESSAGE", "GAP"):
             continue
-        desc = (comp.description or "").lower()
-        if cls == "COUPLING" and "weld" in desc:
+        if is_weld_coupling(comp.type, comp.description, comp.skey):
             continue  # welds are counted in the weld table, not the BOM
+        # Resolved the same way the row's own description is, below: plenty of
+        # exports name the part only in the MATERIALS table.
+        desc = comp.description or materials.get(comp.item_code or "", "")
+        if is_annotation_symbol(comp.type, desc, comp.skey):
+            continue  # a slope arrow is a drawing mark, not material
         key = _bom_key(comp)
         row = rows.get(key)
         if row is None:
@@ -1199,21 +2748,127 @@ def _build_bom(doc: PcfDocument, comps: list[tuple[Component, str]]) -> dict:
 
 _CALLOUT_FONT = 6.0
 _CALLOUT_CAP = _cap_height_mm(_CALLOUT_FONT)
+_CALLOUT_PAD_MM = 0.6        # very tight padding around the number
+_CALLOUT_LEADER_MM = 6.0     # shortest leader the placer will accept
+_CALLOUT_CLEARANCE_MM = 1.0  # whitespace a box keeps from drawn geometry
+
+
+# Whitespace a callout's *leader foot* keeps from a neighbouring fitting's
+# anchor or a weld dot, in page mm. Inside this the leader reads as pointing
+# at the neighbour rather than at the run.
+_ANCHOR_CLEARANCE_MM = 3.0
+
+# Where along a pipe its cut-piece callout may point, as fractions of the run.
+# The midpoint is first so it still wins wherever it is clear, and today's
+# sheets are unchanged; the quarter points are the escape route when a fitting
+# is welded on at the middle.
+_PIPE_ANCHOR_FRACTIONS = (0.5, 0.3, 0.7)
+
+
+def _pipe_anchor_options(comp: Component, proj: Projector) -> list[Vec2]:
+    """Points along a pipe its callout leader may land on, best first.
+
+    A pipe's anchor was hard-wired to the midpoint of its projected body, and
+    a midpoint is exactly where a branch tends to be: an olet welded into the
+    middle of a run put the cut-piece leader on the olet symbol and its weld
+    dot every time, with the balloon then squeezed between the olet's own
+    number and the spool label. The box could move; the foot could not.
+    """
+    eps = comp.end_points
+    if len(eps) < 2:
+        return []
+    a, b = proj.page(eps[0].xyz), proj.page(eps[-1].xyz)
+    span = _v2_sub(b, a)
+    return [_v2_add(a, _v2_scale(span, t)) for t in _PIPE_ANCHOR_FRACTIONS]
+
+
+def _crowding_cost(point: Vec2, occupied: list[Vec2]) -> float:
+    """What it costs to land a leader foot at ``point``.
+
+    Priced per neighbour rather than as a yes/no, so a foot with one fitting
+    nearby beats one with three, and a foot that merely comes close beats one
+    that lands on top.
+    """
+    cost = 0.0
+    for other in occupied:
+        gap = _v2_len(_v2_sub(point, other))
+        if gap < _ANCHOR_CLEARANCE_MM:
+            cost += 4.0 * (1.0 - gap / _ANCHOR_CLEARANCE_MM)
+    return cost
+
+
+def _draw_callout_box(canvas: _Canvas, anchor: Vec2, label: str,
+                      draw_centre: Vec2,
+                      options: list[Vec2] | None = None,
+                      occupied: list[Vec2] | None = None) -> tuple[Vec2, Vec2]:
+    """One square callout box, standing off the run with a leader to it.
+
+    The single style used for **everything the shop has to identify** -- a
+    fitting's item number and a cut piece's label alike. They are the same
+    kind of mark (this is the part in front of you, here is its number in the
+    table), so drawing them differently only asks the reader to learn two
+    conventions for one idea.
+
+    Cut labels used to be written bare against the centreline with no leader.
+    That saved a line and cost clarity: with no leader, which run a label
+    belongs to is inferred from proximity alone, and on a busy sheet -- or
+    wherever the not-to-scale warp brings two runs close -- proximity is not
+    an answer. Every callout now stands clear of the centreline and points.
+    """
+    canvas.pdf.set_font("Helvetica", size=_CALLOUT_FONT)
+    tw = canvas.pdf.get_string_width(label)
+    side = max(tw, _CALLOUT_CAP) + 2 * _CALLOUT_PAD_MM
+    if options:
+        anchor, pos = canvas.place_label_multi(
+            options, side, side, draw_centre,
+            min_leader=_CALLOUT_LEADER_MM, avoid_geometry=True,
+            clearance=_CALLOUT_CLEARANCE_MM,
+            anchor_cost=lambda p: _crowding_cost(p, occupied or []))
+    else:
+        pos = canvas.place_label(anchor, side, side, draw_centre,
+                                 min_leader=_CALLOUT_LEADER_MM,
+                                 avoid_geometry=True,
+                                 clearance=_CALLOUT_CLEARANCE_MM)
+    # Leader to the box *edge*, so the run of it is visible rather than
+    # buried under the knockout, then the box over the top of it.
+    edge = _box_edge_toward(pos, anchor, side, side)
+    canvas.line(anchor, edge, width=0.15)
+    with canvas.pdf.local_context():
+        canvas.pdf.set_fill_color(255, 255, 255)
+        canvas.pdf.set_line_width(0.3)
+        canvas.pdf.rect(pos[0] - side / 2, pos[1] - side / 2, side, side,
+                        style="DF")
+    canvas.text((pos[0], pos[1] + _CALLOUT_CAP / 2), label, size=_CALLOUT_FONT)
+    return anchor, pos
 
 
 def _draw_callouts(canvas: _Canvas, proj: Projector, comps, anchors, bom_rows,
-                   pipe_labels: dict[int, str], draw_centre) -> list[Callout]:
-    """Draw component callouts.
+                   pipe_labels: dict[int, str], draw_centre,
+                   every_instance: bool = True,
+                   weld_dots: list[Vec2] | None = None) -> list[Callout]:
+    """Draw component callouts -- one style for materials and cut pieces.
 
-    Pipe pieces are labelled in place with their cut-list name (e.g. "2A"),
-    adjacent to the run and with no leader. Every other material item gets a
-    tight square item-number box with a leader, one per BOM row (drawn at the
-    first instance). Pipe labels are placed first so the leadered material
-    boxes route around them.
+    Pipe pieces carry their cut-list name (e.g. "2A") and everything else its
+    BOM item number, but both are drawn as the same square box offset from
+    the centreline with a leader to the component. Pipe labels are placed
+    first, so where the sheet is tight they get the shorter leaders: a cut
+    piece is bound to one specific run, while an item number identifies a
+    fitting that the box itself sits beside.
+
+    With ``every_instance`` (the default) each component on the sheet gets its
+    own box, so a BOM row of qty 6 balloons six times -- a fitter has to be
+    able to identify the fitting in front of them, and a single balloon on one
+    of six identical elbows does not do that. With it False only the first
+    instance of each BOM row is ballooned.
+
+    A **pipe** callout gets three places along its run to point at rather than
+    one; a **fitting**'s stays on the fitting, because a balloon that does not
+    point at the part it numbers is worse than a crowded one.
     """
     callouts: list[Callout] = []
+    dots = list(weld_dots or [])
 
-    # -- pass 1: in-place pipe labels (fixed to geometry, no leader) --------
+    # -- pass 1: pipe cut-piece labels --------------------------------------
     for idx, (comp, _ref) in enumerate(comps):
         if idx not in anchors or classify(comp.type) != "PIPE":
             continue
@@ -1221,51 +2876,38 @@ def _draw_callouts(canvas: _Canvas, proj: Projector, comps, anchors, bom_rows,
         if not label:
             continue
         anchor = anchors[idx]
-        eps = [proj.page(p.xyz) for p in comp.end_points]
-        if len(eps) >= 2:
-            perp = _v2_perp(_v2_norm(_v2_sub(eps[1], eps[0])))
-        else:
-            perp = _v2_norm(_v2_sub(anchor, draw_centre)) or (0.0, -1.0)
-        towards = _v2_sub(anchor, draw_centre)
-        side = 1.0 if (towards[0] * perp[0] + towards[1] * perp[1]) >= 0 else -1.0
-        canvas.pdf.set_font("Helvetica", size=_CALLOUT_FONT)
-        tw = canvas.pdf.get_string_width(label)
-        pos = _v2_add(anchor, _v2_scale(perp, side * 2.8))
-        pos = canvas._clamp(pos, tw, _CALLOUT_CAP)
-        canvas.label_boxes.append(
-            (pos[0] - tw / 2, pos[1] - _CALLOUT_CAP / 2, tw, _CALLOUT_CAP))
-        canvas.text((pos[0], pos[1] + _CALLOUT_CAP / 2), label, size=_CALLOUT_FONT)
+        # What the foot must keep clear of: every *other* component's anchor
+        # and every weld dot. The pipe's own anchor is excluded -- it is one
+        # of the candidates, and a run must not be crowded out by itself.
+        occupied = [p for i, p in anchors.items() if i != idx] + dots
+        anchor, pos = _draw_callout_box(
+            canvas, anchor, label, draw_centre,
+            options=_pipe_anchor_options(comp, proj) or [anchor],
+            occupied=occupied)
         callouts.append(Callout(
             item=label, kind="pipe", x_mm=round(pos[0], 2), y_mm=round(pos[1], 2),
             anchor_x_mm=round(anchor[0], 2), anchor_y_mm=round(anchor[1], 2),
-            leadered=False))
+            leadered=True))
 
-    # -- pass 2: square leadered material callouts, one per BOM row ---------
+    # -- pass 2: material item-number callouts ------------------------------
     done: set[tuple] = set()
     for idx, (comp, _ref) in enumerate(comps):
         if idx not in anchors or classify(comp.type) == "PIPE":
             continue
         key = _bom_key(comp)
         row = bom_rows.get(key)
-        if row is None or key in done:
+        if row is None:
             continue
-        done.add(key)
+        if not every_instance:
+            if key in done:
+                continue
+            done.add(key)
         anchor = anchors[idx]
-        label = str(row["item"])
-        canvas.pdf.set_font("Helvetica", size=_CALLOUT_FONT)
-        tw = canvas.pdf.get_string_width(label)
-        pad = 0.6  # very tight padding around the number
-        side_len = max(tw, _CALLOUT_CAP) + 2 * pad
-        pos = canvas.place_label(anchor, side_len, side_len, draw_centre, min_leader=6.0)
-        canvas.line(anchor, pos, width=0.12)
-        with canvas.pdf.local_context():
-            canvas.pdf.set_fill_color(255, 255, 255)
-            canvas.pdf.set_line_width(0.3)
-            canvas.pdf.rect(pos[0] - side_len / 2, pos[1] - side_len / 2,
-                            side_len, side_len, style="DF")
-        canvas.text((pos[0], pos[1] + _CALLOUT_CAP / 2), label, size=_CALLOUT_FONT)
+        _anchor, pos = _draw_callout_box(canvas, anchor, str(row["item"]),
+                                         draw_centre)
         callouts.append(Callout(
-            item=label, kind="material", x_mm=round(pos[0], 2), y_mm=round(pos[1], 2),
+            item=str(row["item"]), kind="material",
+            x_mm=round(pos[0], 2), y_mm=round(pos[1], 2),
             anchor_x_mm=round(anchor[0], 2), anchor_y_mm=round(anchor[1], 2),
             leadered=True))
 
@@ -1426,6 +3068,30 @@ def _item_sort_key(item: str):
         return (1, 0, str(item))
 
 
+# Field *labels* in the title block stay a step below their values, which is
+# the hierarchy the block already read with. Only the values are held to
+# _SHEET_FONT -- they are the part anyone actually reads off the sheet.
+_TITLE_LABEL_FONT = 6.5
+
+
+def _fit_text(pdf, text: str, width_mm: float) -> str:
+    """``text`` trimmed to fit ``width_mm`` at the current font, with an ellipsis.
+
+    A fixed character count cannot do this job: it was 52 characters, chosen
+    against a 6.5 pt font, and it cut every real drawing number mid-word
+    ("...COOLING TOWER-01 02-16-2") while leaving most of the column empty.
+    The column is wide; measure it.
+    """
+    if pdf.get_string_width(text) <= width_mm:
+        return text
+    ellipsis = "..."
+    room = max(0.0, width_mm - pdf.get_string_width(ellipsis))
+    cut = text
+    while cut and pdf.get_string_width(cut) > room:
+        cut = cut[:-1]
+    return cut + ellipsis if cut else ""
+
+
 def _draw_title_block(canvas: _Canvas, doc: PcfDocument, options: RenderOptions,
                       x: float, y: float, w: float, h: float) -> None:
     pdf = canvas.pdf
@@ -1470,10 +3136,10 @@ def _draw_title_block(canvas: _Canvas, doc: PcfDocument, options: RenderOptions,
         row = n // 2
         fx = fields_x + col * col_w
         fy = y + 4 + row * (h - 6) / 3
-        pdf.set_font("Helvetica", size=5.0)
+        pdf.set_font("Helvetica", size=_TITLE_LABEL_FONT)
         pdf.text(fx, fy, label)
-        pdf.set_font("Helvetica", size=6.5)
-        pdf.text(fx, fy + 3.0, str(value)[:52])
+        pdf.set_font("Helvetica", size=_SHEET_FONT)
+        pdf.text(fx, fy + 3.4, _fit_text(pdf, str(value), col_w - 4))
 
     # Drawing properties and requirements / quality notes on the right end.
     list_x = fields_x + 2 * col_w + 4

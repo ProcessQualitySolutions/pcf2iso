@@ -83,6 +83,12 @@ def main(argv=None) -> int:
         note_bits = [row["label"], row["joint"], row["nps"]]
         if joins:
             note_bits.append(f"joins {joins}")
+        # Hybrid-split sheets declare inter-spool joints: "Field Weld" plus
+        # the two spool ids ride along into the map item's notes.
+        if row.get("notes"):
+            note_bits.append(row["notes"])
+        if row.get("spool"):
+            note_bits.append(f"spool {row['spool']}")
         items.append({
             "label": row["weld_number"],
             "x_position": x,
@@ -97,6 +103,8 @@ def main(argv=None) -> int:
                 "description": row["description"],
                 "uci": row.get("uci", ""),
                 "neighbors": row["neighbors"],
+                "spool": row.get("spool", ""),
+                "notes": row.get("notes", ""),
                 "world_xyz": [float(row["world_x"]), float(row["world_y"]),
                               float(row["world_z"])],
             },

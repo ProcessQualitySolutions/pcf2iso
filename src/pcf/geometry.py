@@ -211,6 +211,54 @@ class ConnectivityGraph:
         return groups
 
 
+def flood_values(
+    components: list[Component],
+    values: list[str | None],
+    tolerance: float,
+    *,
+    graph: ConnectivityGraph | None = None,
+) -> list[str | None]:
+    """Fill unlabelled entries with the value of their nearest labelled peer.
+
+    Connected components inherit through the adjacency graph (lowest-index
+    labelled neighbour wins, so the result is deterministic); disconnected
+    unlabelled islands take the value of the nearest labelled component by
+    geometry. A list with no labels at all comes back unchanged -- callers
+    decide whether that is an error.
+    """
+    values = list(values)
+    pending = {i for i, v in enumerate(values) if v is None}
+    if not pending or len(pending) == len(values):
+        return values
+    if graph is None:
+        graph = ConnectivityGraph(components, tolerance)
+    changed = True
+    while pending and changed:
+        changed = False
+        for i in sorted(pending):
+            labelled = sorted(
+                n for n in graph.neighbours(i) if values[n] is not None)
+            if labelled:
+                values[i] = values[labelled[0]]
+                pending.discard(i)
+                changed = True
+    for i in sorted(pending):
+        nearest = min(
+            (j for j, v in enumerate(values) if v is not None),
+            key=lambda j: _component_distance(components, i, j),
+        )
+        values[i] = values[nearest]
+    return values
+
+
+def _component_distance(components: list[Component], i: int, j: int) -> float:
+    pts_i = [p.xyz for p in components[i].all_points()]
+    pts_j = [p.xyz for p in components[j].all_points()]
+    if not pts_i or not pts_j:
+        return float("inf")
+    return min(dist(a, b) for a in pts_i for b in pts_j)
+
+
 def components_at_point(
     components: list[Component], point: Vec3, tolerance: float
 ) -> list[int]:

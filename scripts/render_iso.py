@@ -31,6 +31,21 @@ SCALE bottom-left. This warps only the picture; cut lengths, BOM totals and
 dimension text always come from the true model. --to-scale disables it for
 a render (or set "not_to_scale": false in project.json for the whole job).
 
+Skew: piping that is flat to the ground but runs on a 45/135/225/315-degree
+bearing projects as a dead vertical line in a strict isometric -- the same
+line a riser draws. Sheets containing such a run are skewed about 10 degrees
+off vertical so the two read apart (risers stay vertical). --skew-deg sets
+the angle for a render; 0 renders a strict isometric.
+
+Continuations: where the piping runs off a sheet, the drawing gets an arrow
+and a block naming the NEXT RENDERED DRAWING plus that point's plant N/E/EL
+coordinates. Which drawing that is can only be answered by the whole set, so
+render a job's sheets together (a glob does this) rather than one at a time;
+--peer adds files to resolve against without rendering them, and
+--no-continuations turns the pass off. A sheet rendered alone resolves
+nothing, and piping that continues past everything in the set falls back to
+the PCF's own line reference with a warning.
+
 Before rendering, each non-sheet file is checked for disconnected piping
 groups (the split_by_distance.py check); a file that separates into
 multiple drawings prints a warning -- split it first rather than rendering
@@ -49,10 +64,17 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from _common import collect_pcf_files, load_or_exit, parse_properties, render_artifacts
+from _common import (
+    collect_pcf_files,
+    load_or_exit,
+    parse_properties,
+    print_workspace_guard,
+    render_artifacts,
+)
 
 from pcf import (  # noqa: E402
     ConnectivityGraph,
+    build_continuation_map,
     default_split_distance,
     find_project_root,
     is_sheet_pcf,
@@ -145,6 +167,19 @@ def main(argv=None) -> int:
                              "(e.g. \"LINE SPEC=CS150\"); repeatable; MERGES "
                              "into the project's standing properties")
     parser.add_argument("--no-dims", action="store_true", help="skip dimension callouts")
+    parser.add_argument("--peer", action="append", metavar="PATH",
+                        help="extra .pcf files or directories to resolve "
+                             "continuation callouts against, without "
+                             "rendering them; repeatable. The files being "
+                             "rendered always resolve against each other")
+    parser.add_argument("--no-continuations", action="store_true",
+                        help="skip the continuation callouts that name the "
+                             "drawing the piping runs onto")
+    parser.add_argument("--spool-key", metavar="KEY",
+                        help="label the sheet's spools by this attribute and "
+                             "declare welds between spools as field welds "
+                             "(hybrid mode; the project's split_mode=hybrid "
+                             "spool_key applies automatically)")
     parser.add_argument("--detect-ffw", action="store_true",
                         help="also derive field-fit welds at bare touching joints")
     parser.add_argument("--balloon-spread", type=float, metavar="FACTOR",
@@ -166,6 +201,10 @@ def main(argv=None) -> int:
     parser.add_argument("--nts-max-mm", type=float, metavar="MM",
                         help="maximum visual pipe run length on the page "
                              "(not-to-scale mode, default 70)")
+    parser.add_argument("--skew-deg", type=float, metavar="DEG",
+                        help="visual skew of flat 45/135/225/315-degree runs, "
+                             "which a strict isometric draws vertically on top "
+                             "of the risers (default 10; 0 = strict isometric)")
     args = parser.parse_args(argv)
 
     files = collect_pcf_files(args.paths)
@@ -185,20 +224,39 @@ def main(argv=None) -> int:
         "properties": parse_properties(args.properties),
         "show_dimensions": False if args.no_dims else None,
         "detect_ffw": True if args.detect_ffw else None,
+        "spool_key": args.spool_key.strip().upper() if args.spool_key else None,
         "balloon_spread": balloon_spread,
         "not_to_scale": (False if args.to_scale
                          else True if args.not_to_scale else None),
         "nts_min_mm": args.nts_min_mm,
         "nts_max_mm": args.nts_max_mm,
+        "skew_deg": args.skew_deg,
     }
     overrides = {k: v for k, v in overrides.items() if v is not None}
 
     out_dir = Path(args.out_dir) if args.out_dir else None
-    for path in files:
-        doc = load_or_exit(path)
+    loaded = [(path, load_or_exit(path)) for path in files]
+    for path, doc in loaded:
         _warn_if_needs_split(doc, path)
+
+    # Continuation callouts name the drawing the piping runs onto, so they
+    # are resolved across every file in this invocation plus any --peer
+    # sheets. Rendering one sheet on its own therefore says nothing about its
+    # neighbours: render the set together (which is what a glob does), or
+    # name the neighbours with --peer.
+    cont_map: dict[str, list] = {}
+    if not args.no_continuations:
+        peers = [(p.stem, load_or_exit(p))
+                 for p in (collect_pcf_files(args.peer) if args.peer else [])
+                 if p not in files]
+        cont_map = build_continuation_map(
+            [(path.stem, doc) for path, doc in loaded] + peers)
+
+    for path, doc in loaded:
+        per_file = dict(overrides)
+        per_file["continuations"] = cont_map.get(path.stem, [])
         result, (pdf_path, csv_path, dims_path, bom_path, cuts_path) = render_artifacts(
-            doc, path, overrides, out_dir
+            doc, path, per_file, out_dir
         )
         print(f"{path.name}:")
         print(f"  drawing  {pdf_path}")
@@ -207,9 +265,16 @@ def main(argv=None) -> int:
         print(f"  cuts     {cuts_path} ({len(result.cut_pieces)} pieces)")
         print(f"  dims     {dims_path} "
               f"({sum(1 for d in result.dimensions if not d.suppressed)} shown)")
+        for cont in result.continuations:
+            how = "drawing" if cont.resolved else "PCF reference (unresolved)"
+            print(f"  cont.    {cont.label} -- {how}")
         for warning in result.warnings:
             print(f"  WARNING: {warning}")
 
+    # Drawings are what a user asks to be "sent over", so the batch
+    # renderer says plainly where they live and refuses to let a stray
+    # archive in the workspace go unremarked.
+    print_workspace_guard(find_project_root(files[0]))
     return 0
 
 

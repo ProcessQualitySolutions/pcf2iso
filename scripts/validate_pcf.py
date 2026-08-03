@@ -9,12 +9,23 @@ Checks, per file:
     should usually be one island; more may mean bad coordinates)
   - round-trip: the file re-emits byte-identically through the parser
 
+And, once per workspace the files belong to:
+  - no archives (.zip, .7z, .tar.gz, ...) anywhere in the workspace tree
+    or the CAD src folder. Zips are transport, never a deliverable, so a
+    workspace that contains one has either shipped an archive instead of
+    the folder tree or never unpacked a transport zip. This is an ERROR:
+    it is the one check here that is about the delivery, not the piping,
+    and it is the reason this command is worth running before handing a
+    job over. Fix it with unpack_workspace.py (or by deleting the
+    archive), never by re-zipping.
+
 Exit code is non-zero when any ERROR-severity issue is found, so the
 command doubles as a CI gate.
 
 Examples:
     python validate_pcf.py job/source/
     python validate_pcf.py suspect.pcf --json
+    python validate_pcf.py job/source/ --no-workspace-check   # PCFs only
 """
 
 from __future__ import annotations
@@ -22,9 +33,14 @@ from __future__ import annotations
 import argparse
 import json
 
-from _common import collect_pcf_files
+from _common import collect_pcf_files, workspace_guard
 
-from pcf import parse_document, write_document  # noqa: E402
+from pcf import (  # noqa: E402
+    find_project_root,
+    parse_document,
+    stray_archive_problem,
+    write_document,
+)
 from pcf.geometry import ConnectivityGraph, model_tolerance  # noqa: E402
 from pcf.skeys import classify  # noqa: E402
 
@@ -95,18 +111,38 @@ def validate(path) -> list[dict]:
     return issues
 
 
+def validate_workspaces(files) -> list[dict]:
+    """Workspace-level checks: one pass per distinct project root."""
+    issues: list[dict] = []
+    roots: list = []
+    for path in files:
+        root = find_project_root(path)
+        if root is not None and root not in roots:
+            roots.append(root)
+    for root in roots:
+        for stray in workspace_guard(root):
+            issues.append({"file": str(root), "severity": "ERROR",
+                           "message": stray_archive_problem(stray)})
+    return issues
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("paths", nargs="+", help=".pcf files or directories")
     parser.add_argument("--json", action="store_true", help="emit JSON to stdout")
+    parser.add_argument("--no-workspace-check", action="store_true",
+                        help="skip the workspace-level checks (stray "
+                             "archives) and lint the PCF files only")
     args = parser.parse_args(argv)
 
     all_issues: list[dict] = []
     files = collect_pcf_files(args.paths)
     for path in files:
         all_issues.extend(validate(path))
+    if not args.no_workspace_check:
+        all_issues.extend(validate_workspaces(files))
 
     if args.json:
         print(json.dumps(all_issues, indent=2))

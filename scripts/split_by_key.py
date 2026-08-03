@@ -52,7 +52,9 @@ from pathlib import Path
 from _common import collect_pcf_files, load_or_exit, render_artifacts
 
 from pcf import (  # noqa: E402
+    aggregate_candidates,
     archive_file,
+    build_continuation_map,
     derive_welds,
     find_project_root,
     is_sheet_pcf,
@@ -62,7 +64,7 @@ from pcf import (  # noqa: E402
     save,
     save_config,
     split_by_key,
-    survey_split_keys,
+    survey_report,
     working_dir_for,
 )
 
@@ -72,55 +74,12 @@ _TOP_OTHERS = 8
 
 
 def _survey_file(source: Path, with_cohesion: bool) -> dict:
-    doc = load_or_exit(source)
-    comps = doc.real_components()
-    surveys = survey_split_keys(doc, with_cohesion=with_cohesion)
-    return {
-        "file": str(source),
-        "component_count": len(comps),
-        "pipeline_count": len(doc.pipelines),
-        "keys": [
-            {
-                "key": s.key,
-                "present": s.present,
-                "coverage": round(s.coverage, 4),
-                "distinct": s.distinct,
-                "candidate": s.is_candidate,
-                "cohesion": None if s.cohesion is None else round(s.cohesion, 4),
-                "avg_group_size": round(s.present / s.distinct, 2) if s.distinct else 0,
-            }
-            for s in surveys
-        ],
-    }
+    return survey_report(load_or_exit(source), source,
+                         with_cohesion=with_cohesion)
 
 
-def _aggregate(reports: list[dict]) -> list[dict]:
-    """Keys that are split candidates in EVERY surveyed file, ranked."""
-    per_key: dict[str, list[dict]] = {}
-    for report in reports:
-        for entry in report["keys"]:
-            per_key.setdefault(entry["key"], []).append(entry)
-    out = []
-    for key, entries in per_key.items():
-        if len(entries) < len(reports):
-            continue
-        if not all(e["candidate"] for e in entries):
-            continue
-        cohesions = [e["cohesion"] for e in entries if e["cohesion"] is not None]
-        out.append({
-            "key": key,
-            "files": len(entries),
-            "total_sheets": sum(e["distinct"] for e in entries),
-            "min_cohesion": min(cohesions) if cohesions else None,
-            "avg_group_size": round(
-                sum(e["present"] for e in entries)
-                / sum(e["distinct"] for e in entries), 2),
-        })
-    out.sort(key=lambda e: (
-        -(e["min_cohesion"] if e["min_cohesion"] is not None else -1.0),
-        e["total_sheets"], e["key"] == "PIPELINE-REFERENCE", e["key"],
-    ))
-    return out
+# Kept under the old private name for callers of this module.
+_aggregate = aggregate_candidates
 
 
 def _print_survey(reports: list[dict], aggregate: list[dict]) -> None:
@@ -236,6 +195,9 @@ def main(argv=None) -> int:
         if args.set_key:
             config.split_key = args.key.strip().upper()
             changed.append(f"split_key={config.split_key}")
+            if config.split_mode != "key":
+                config.split_mode = "key"
+                changed.append("split_mode=key")
         if args.auto_split:
             config.auto_split = args.auto_split == "on"
             changed.append(f"auto_split={config.auto_split}")
@@ -276,6 +238,9 @@ def main(argv=None) -> int:
     # ---- check / apply ---------------------------------------------------
     auto_split = bool(config.auto_split) if config else False
     all_reports = []
+    # Sheets to render once every source has been split: continuation
+    # callouts name the *next drawing*, which only the whole set can answer.
+    jobs: list[tuple[Path, object]] = []
     for source in sources:
         doc = load_or_exit(source)
         result = split_by_key(doc, key)
@@ -328,11 +293,20 @@ def main(argv=None) -> int:
                           "source audit; CSV exports come from the sheets")
 
         if not args.no_render:
-            for target in written:
-                part_doc = load_or_exit(target)
-                render_result, paths = render_artifacts(part_doc, target, {})
-                print(f"rendered {paths[0].name} "
-                      f"({len(render_result.welds)} welds)")
+            # Render the in-memory parts directly -- the saved bytes ARE
+            # these documents (lossless writer), so re-parsing them back
+            # from disk would only double the parse cost.
+            jobs.extend(zip(written, result.parts))
+
+    if jobs:
+        cont_map = build_continuation_map([(t.stem, d) for t, d in jobs])
+        for target, part in jobs:
+            render_result, paths = render_artifacts(
+                part, target, {"continuations": cont_map.get(target.stem, [])})
+            conts = (f", {len(render_result.continuations)} continuation(s)"
+                     if render_result.continuations else "")
+            print(f"rendered {paths[0].name} "
+                  f"({len(render_result.welds)} welds{conts})")
 
     if args.as_json:
         print(json.dumps(all_reports if len(all_reports) > 1 else all_reports[0],

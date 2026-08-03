@@ -466,29 +466,9 @@ def split_by_key(
         raise SplitError(f"no component carries a {key_u} value")
 
     notes: list[str] = []
-    pending = {i for i, v in enumerate(values) if v is None}
-    if pending:
+    if any(v is None for v in values):
         tol = tolerance if tolerance is not None else geometry.model_tolerance(work)
-        graph = geometry.ConnectivityGraph(comps, tol)
-        # Flood values outward from labelled components; the lowest-index
-        # labelled neighbour wins, so the result is deterministic.
-        changed = True
-        while pending and changed:
-            changed = False
-            for i in sorted(pending):
-                labelled = sorted(
-                    n for n in graph.neighbours(i) if values[n] is not None)
-                if labelled:
-                    values[i] = values[labelled[0]]
-                    pending.discard(i)
-                    changed = True
-        for i in sorted(pending):
-            # Disconnected unlabelled island: nearest labelled component.
-            nearest = min(
-                (j for j, v in enumerate(values) if v is not None),
-                key=lambda j: _group_distance(comps, {i}, {j}),
-            )
-            values[i] = values[nearest]
+        values = geometry.flood_values(comps, values, tol)
         unlabelled = sum(1 for v in values if v is None)
         assert unlabelled == 0
         notes.append(

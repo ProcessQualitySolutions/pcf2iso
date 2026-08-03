@@ -22,11 +22,13 @@ DEFAULT_OUTPUT = REPO_ROOT / f"{SKILL_NAME}.skill"
 
 EXCLUDE_RELPATHS = {
     "package.py",
+    "sync_render_review.bat",
+    "_render_review_patch_skill.md",
 }
 EXCLUDE_DIRS = {
     ".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache",
     ".idea", ".vscode", "dist", "build", "node_modules", ".claude",
-    "tmp_references",
+    "tmp_references", "_render_review",
 }
 EXCLUDE_SUFFIXES = {".pyc", ".pyo", ".pdf", ".skill"}
 EXCLUDE_BASENAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}

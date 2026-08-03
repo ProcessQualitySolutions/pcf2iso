@@ -53,6 +53,13 @@ def classify(component_type: str) -> str:
         return "ELBOW"
     if t.startswith(("TEE-SET-ON", "TEE-STUB", "OLET", "ELBOLET", "CROSS-SET-ON", "CROSS-STUB")):
         return "OLET"
+    # Branch bosses come out of real exporters under their trade names --
+    # WELDOLET, SOCKOLET, THREDOLET, NIPOLET, LATROLET -- none of which
+    # *start* with "OLET", so they used to fall through to OTHER and draw as
+    # a bare line. Hyphens and underscores are already normalised above, and
+    # stripping them catches THREAD-O-LET too.
+    if "OLET" in t.replace("-", ""):
+        return "OLET"
     if t.startswith("TEE") or t.startswith("CROSS") or t.startswith("Y-PIECE"):
         return "TEE"
     if t.startswith("VALVE"):
@@ -124,3 +131,70 @@ def is_slip_on_flange(description: str | None) -> bool:
         return False
     hay = description.lower()
     return "slip-on" in hay or "slip on" in hay or "(slip-on)" in hay or " so " in f" {hay} "
+
+
+# Real exports are inconsistent about flanges: plenty of them arrive as
+# COUPLING/OTHER records whose only evidence of being a flange is the
+# description ("Sch.80 Weld Neck Flange RF #300") or a FL- SKEY. Symbol
+# dispatch and dimension landmarks need to see those as flanges; the BOM,
+# cut list, and weld derivation keep using classify() unchanged so material
+# accounting is never altered by a display heuristic.
+_FLANGE_WORDS = ("flange", "flg", "blind")
+
+
+def looks_like_flange(component_type: str, description: str | None = None,
+                      skey: str | None = None) -> bool:
+    """Display-level flange test: the class, the SKEY, or the description."""
+    if classify(component_type) == "FLANGE":
+        return True
+    if classify(component_type) not in ("COUPLING", "OTHER"):
+        return False
+    if skey and skey.upper().startswith("FL"):
+        return True
+    hay = (description or "").lower()
+    return any(word in hay for word in _FLANGE_WORDS)
+
+
+def is_weld_coupling(component_type: str, description: str | None = None,
+                     skey: str | None = None) -> bool:
+    """A COUPLING record that is really a weld, not a piece of material.
+
+    The tell is "weld" in the description ("Shop Weld - .0625"), but that
+    word also opens "Weld Neck Flange RF STD #150" -- and the dominant
+    exporter dialect ships weld-neck flanges as COUPLING records. Matching
+    on the word alone dropped those flanges off the BOM and off the sheet's
+    callouts while they were still drawn, so a flange test comes first: a
+    flange is material and is always accounted for.
+    """
+    if classify(component_type) != "COUPLING":
+        return False
+    if looks_like_flange(component_type, description, skey):
+        return False
+    return "weld" in (description or "").lower()
+
+
+# Annotation records an exporter ships as components: pipe flow arrows and
+# slope arrows. They are drafting marks, not things anyone buys or welds.
+_ANNOTATION_WORDS = ("flow arrow", "slope arrow")
+
+
+def is_annotation_symbol(component_type: str, description: str | None = None,
+                         skey: str | None = None) -> bool:
+    """A record that is a drawing symbol rather than a piece of material.
+
+    Exporters emit pipe flow arrows and slope arrows as MISC-COMPONENT
+    records carrying a single repeated point and zero weight. They classify
+    as INSTRUMENT, so they used to earn a BOM row, an item number and a
+    balloon apiece -- a fabricator was being asked to buy a slope arrow --
+    while drawing nothing, because a symbol whose two ends are the same
+    point has no axis to draw a body along.
+
+    Matched on the description, which is unambiguous ("6 inch pipe slope
+    arrow"): no real material is named a flow or slope arrow. The SKEY these
+    arrive under (CHPL) is not specific enough to key on by itself. Pass the
+    *resolved* description -- the component's own, falling back to the
+    MATERIALS table -- because plenty of exports name the part in only one
+    of the two.
+    """
+    hay = (description or "").lower()
+    return any(word in hay for word in _ANNOTATION_WORDS)

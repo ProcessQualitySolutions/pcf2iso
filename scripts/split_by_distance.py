@@ -93,6 +93,11 @@ def main(argv=None) -> int:
     parser.add_argument("--no-render", action="store_true",
                         help="with --apply: write sheets without rendering "
                              "(bulk staging only -- render before presenting)")
+    parser.add_argument("--spool-key", metavar="KEY",
+                        help="hybrid mode: label each sheet's spools by this "
+                             "attribute (e.g. SPOOL-IDENTIFIER) and declare "
+                             "welds between spools as field welds (F.W. on "
+                             "the sheet, 'Field Weld' in the welds CSV notes)")
     parser.add_argument("--set-distance", action="store_true",
                         help="save --distance to project.json as the job default")
     parser.add_argument("--auto-split", choices=["on", "off"],
@@ -198,9 +203,12 @@ def main(argv=None) -> int:
                             "source audit; CSV exports come from the sheets")
 
     if not args.no_render:
-        for target in written:
-            part_doc = load_or_exit(target)
-            render_result, paths = render_artifacts(part_doc, target, {})
+        overrides = ({"spool_key": args.spool_key.strip().upper()}
+                     if args.spool_key else {})
+        # Render the in-memory parts directly -- the saved bytes ARE these
+        # documents (lossless writer); re-parsing would double the cost.
+        for target, part in zip(written, result.parts):
+            render_result, paths = render_artifacts(part, target, dict(overrides))
             print(f"rendered {paths[0].name} ({len(render_result.welds)} welds)")
 
     return 0
