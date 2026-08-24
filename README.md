@@ -122,3 +122,7 @@ The parser round-trips byte-identically (verified against 752 production
 PCF exports); the example spool in `examples/` doubles as the test fixture.
 
 MIT license.
+
+## Repository
+
+[github.com/ProcessQualitySolutions/pcf2iso](https://github.com/ProcessQualitySolutions/pcf2iso)
