@@ -583,6 +583,108 @@ upload from the master file's artifacts.**
 
 **tabloid (11x17) is the default and the target sheet** -- it is the
 standard iso size in the oil, gas, food, and pharma fabrication world this
-tooling serves. a3, letter, and a4 exist as overrides only. Always
-landscape. Weld CSV rows carry the page size so downstream scaling never
-guesses.
+tooling serves. The default is landscape; use `--paper tabloid-portrait`
+for tall risers. A3, letter, and A4 are landscape overrides. Weld CSV rows
+carry the actual first-page dimensions and positions. Cut-list and note
+continuations use the same page size and do not add or move weld marks.
+
+### Connected faces and collision-aware annotation layout
+
+An ordinary flange remains a T, with one long bar on the gasket side. The
+renderer selects a common cross-axis for each connected, nearly collinear
+flange, gasket and inline valve set. It uses the longest member as the stable
+reference. Branching/angle valves choose an axis at each port instead. A valve
+face is inset at an FL end or a resolved mating flange/gasket. This is a
+drawing convention, not a physical gap added to the model.
+
+Automatic, default-offset straight dimensions try 9, 14 and 6 mm lanes
+on up to four projected directions. Adjacent collinear spans prefer to stay
+on one track. A manual dimension or a non-default offset (including zero)
+keeps its specified magnitude. Offset-box legs keep their existing offsets.
+The dimension sidecar describes the requested offset, not the final lane.
+Material and pipe callouts score the leader path as well as its box, keeping
+clear of part geometry, existing labels, extension lines and weld marks when
+space allows. Search is deterministic and bounded; on a crowded drawing
+the least-cost position can still require review.
+
+To inspect a horizontal and a vertical assembly on one sheet:
+
+    python scripts/render_iso.py examples/flanged_valve.pcf --out-dir review
+
+The example is a symbol/layout check, not a fabrication drawing; no weld
+records are specified. In particular this patch does not infer missing welds.
+
+### Schematic fitting readability
+
+Not-to-scale is a deterministic rendering mode, not an instruction for the
+agent to redraw anything. Pipelines keep their model dimensions, materials,
+weld XYZ, and connection points. Only PDF geometry and the page XY
+registered to it move. `--to-scale` bypasses both visual length fitting and
+the schematic review stamp.
+
+The warp includes the inline valve, flange, and gasket spans in the same
+skew-preserving calculations as their connected piping. After normal
+fitting, an inline valve body projected below the `nts_min_mm` target
+triggers at most two fitting-first layouts. They tighten ordinary spans
+and reserve more of the projection for the entire valve body, even when
+a centre point or other station subdivides it. The renderer keeps a trial
+only if it reduces the count or total deficit of undersized valves without
+making a formerly legible valve undersized. Root gaps and the eccentric
+reducer protection are retained.
+
+A crowded sheet, a nearly end-on view, or long and short rolled spans
+constrained to the same slope can still prevent a good fit. The page then
+says **SMALL VALVES: REVIEW VIEW OR SPLIT SHEET**; the CLI warning identifies
+the BOM items. Changing the view or splitting the sheet into fabrication
+spools is preferable to detaching a valve or masking a weld. Multiport
+and angle valves are not treated as straight two-port bodies by this
+pass. A short body is a layout flag, not a check of every symbol or
+fabrication suitability.
+
+Reproduce the original synthetic long-run case in separate output folders:
+
+    python scripts/render_iso.py examples/long-run-valve.pcf --out-dir review/nts
+    python scripts/render_iso.py examples/long-run-valve.pcf --to-scale --out-dir review/scale
+
+### Catalog-aware symbols and drafting conventions
+
+- Specific valve families use the catalog SKEY before prose: VT gate, VG
+  globe, VY butterfly, VR/AR relief/vent, VB ball, VC/CK check. Basic or
+  unsupported keys can use unambiguous wording (including the MATERIALS
+  description), otherwise keep a neutral bow tie. A ball check is not a
+  ball valve. A relief/vent key alone does not assert a PSV.
+- CV/CA/C3/C4 identify control valves; the corresponding SV, MV and HV
+  families and their angle/multiway variants indicate square, motor and
+  hand, respectively. These work as valve glyphs on INSTRUMENT records
+  without reclassifying the BOM. Direction comes from a compatible explicit
+  SPINDLE-DIRECTION when present; a check key is not a flow-direction arrow.
+  The renderer does not interpret every spindle/gearbox option.
+- TI/TA/TO/TR identify trap geometries. FI is an inline filter, not
+  automatically a Y-strainer: FY or an explicit Y-strainer description gives
+  the cleanout mark. FA/FO/FR/FX preserve their angular/offset/return
+  endpoint paths when centers are available. The projected cleanout mark
+  without orientation data does not establish installation orientation or
+  a third pipe connection. General instruments keep their own neutral mark.
+- FLBL selects the blind double face and retains the normal flange T stem
+  when two endpoints exist. Mating faces continue to share the prior
+  assembly plane.
+- Explicit WELD records do not appear as purchased items or material
+  balloons; positional/identification exports stay intact. WW (shop), WS
+  (erection) and WF (field fit) and common listed variants set the existing
+  location label separately from BW/SW/fillet joint geometry. Offshore
+  evidence is preserved in notes rather than creating a new CSV enum.
+  A socket bracket remains attached to the weld's page position and opens
+  toward a uniquely identified inserted pipe; unresolved pipe side uses a
+  neutral dot. An actual socket weld coupling or butt weld union stays a
+  material item. Legacy gap couplings still require both a joint-only
+  description and short modeled span.
+
+These are deterministic schematic conventions, not a claim of matching
+every Isogen plot or ISO/ISA certification. Customer legend overrides,
+remaining custom controls, other trap/strainer internals, safety discs,
+support hardware, and indented/associated weld dialects need reviewed
+reference plots and targeted coverage. Family references:
+[Hexagon valve catalog](https://docs.hexagonppm.com/r/en-US/Isogen-Symbol-Key-SKEY-Definitions-Reference/Version-2016-14.0-UPDATED/282144),
+[Hexagon extended SKEY index](https://docs.hexagonppm.com/r/en-US/Intergraph-Smart-3D-Isogen-Isometric-Drawings/11/83679),
+[AVEVA filter catalog including FY](https://help.aveva.com/AVEVA_Everything3D/2.1/ISORM/ISORM4.04.08.html),
+[Hexagon weld properties](https://docs.hexagonppm.com/r/en-US/PCF-Reference-Guide/Version-15/274377).

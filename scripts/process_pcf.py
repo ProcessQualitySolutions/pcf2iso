@@ -83,13 +83,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 from _common import (
+    add_render_style_flags,
+    render_style_overrides,
     collect_pcf_files,
     load_or_exit,
     print_workspace_guard,
     render_artifacts,
+    resolve_render_options,
     workspace_guard,
 )
 
@@ -202,6 +206,22 @@ def _render_overrides(scheme) -> dict:
     if scheme["type"] == "hybrid":
         return {"spool_key": scheme["key"]}
     return {}
+
+
+_NTS_RANGE_ERROR = "not-to-scale targets must be finite and satisfy 0 < nts-min-mm <= nts-max-mm"
+
+
+def _valid_nts_range(minimum: float | None, maximum: float | None) -> bool:
+    return (all(math.isfinite(value) and value > 0
+                for value in (minimum, maximum) if value is not None)
+            and (minimum is None or maximum is None or minimum <= maximum))
+
+
+def _check_render_scale(path: Path, overrides: dict) -> None:
+    options = resolve_render_options(path, overrides)
+    if options.not_to_scale and not _valid_nts_range(options.nts_min_mm, options.nts_max_mm):
+        raise SystemExit(f"{path.name}: {_NTS_RANGE_ERROR}")
+
 
 
 def _sheet_targets(source: Path, result, out_dir: Path) -> list[tuple[Path, str | None]]:
@@ -327,7 +347,21 @@ def main(argv=None) -> int:
                         help="machine-readable output")
     parser.add_argument("--out-dir", metavar="DIR",
                         help="sheet folder (default: project working/)")
+    scale_group = parser.add_mutually_exclusive_group()
+    scale_group.add_argument("--to-scale", dest="not_to_scale", action="store_false",
+                             help="render true to scale for this run")
+    scale_group.add_argument("--not-to-scale", dest="not_to_scale", action="store_true",
+                             help="force schematic rendering for this run")
+    parser.set_defaults(not_to_scale=None)
+    parser.add_argument("--nts-min-mm", type=float, metavar="MM",
+                        help="minimum visual pipe/nipple length in schematic mode")
+    parser.add_argument("--nts-max-mm", type=float, metavar="MM",
+                        help="maximum visual pipe run length in schematic mode")
+    add_render_style_flags(parser)
     args = parser.parse_args(argv)
+    if args.not_to_scale is not False and not _valid_nts_range(
+            args.nts_min_mm, args.nts_max_mm):
+        parser.error(_NTS_RANGE_ERROR)
     if args.split == "none" and (args.key or args.distance is not None):
         raise SystemExit("--split none renders whole files; it takes no "
                          "--key or --distance")
@@ -419,6 +453,13 @@ def main(argv=None) -> int:
     status = "ok"
     file_reports = []
     overrides = _render_overrides(scheme)
+    overrides.update(render_style_overrides(args))
+    # Rendering flags are per invocation, not part of the persisted split policy.
+    overrides.update({name: value for name, value in (
+        ("not_to_scale", args.not_to_scale),
+        ("nts_min_mm", args.nts_min_mm),
+        ("nts_max_mm", args.nts_max_mm),
+    ) if value is not None})
     # Everything this run will render: (target path, document, report entry,
     # print prefix). Collected before anything is drawn because a continuation
     # callout has to name the *next drawing*, and which drawing that is cannot
@@ -430,6 +471,7 @@ def main(argv=None) -> int:
 
         result = None if scheme["type"] == "none" else _split(doc, scheme)
         if result is None or len(result.parts) == 1:
+            _check_render_scale(source, overrides)
             report["sheet_count"] = 1
             report["action"] = "rendered"
             jobs.append((source, doc, report, f"{source.name}: one sheet -- "))
@@ -457,6 +499,8 @@ def main(argv=None) -> int:
                           f"components, {entry['welds']} welds{value}")
             continue
 
+        for target, _value in targets:
+            _check_render_scale(target, overrides)
         out_dir.mkdir(parents=True, exist_ok=True)
         written = []
         for (target, _value), part in zip(targets, result.parts):
@@ -492,7 +536,11 @@ def main(argv=None) -> int:
     for target, part, entry, prefix in jobs:
         overrides_here = dict(overrides)
         overrides_here["continuations"] = cont_map.get(target.stem, [])
-        render_result, paths = render_artifacts(part, target, overrides_here)
+        try:
+            render_result, paths = render_artifacts(part, target, overrides_here)
+        except ValueError as exc:
+            raise SystemExit(f"{target.name}: {exc}") from None
+        entry["warnings"] = list(render_result.warnings)
         entry["artifacts"] = _artifact_names(paths)
         entry["continuations"] = [
             {"drawing": c.drawing, "reference": c.reference,
@@ -504,6 +552,8 @@ def main(argv=None) -> int:
                      if render_result.continuations else "")
             print(f"{prefix}rendered {paths[0].name} "
                   f"({len(render_result.welds)} welds{conts})")
+            for warning in render_result.warnings:
+                print(f"  {target.name}: warning: {warning}")
 
     # An applied choice becomes the job policy so later sessions skip the
     # menu entirely. Trivial no-split decisions are NOT persisted -- new

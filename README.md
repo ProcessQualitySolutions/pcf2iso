@@ -35,9 +35,9 @@ license, with an AI agent driving the workflow.
   excluded from the source audit, and CSV exports come from the sheets.
 - **Render** single-line isometric PDFs: true-isometric projection (with
   flat 45-degree runs skewed ~10 degrees off vertical so they do not draw
-  on top of the risers), not-to-scale by default (visual spans clamped into
-  a readable range, NOT TO SCALE stamp; numbers always stay true),
-  user-chosen north axis
+  on top of the risers), not-to-scale by default (visual spans aim for a
+  readable range, with a short-valve fitting pass and a visible review note
+  if space remains tight; the numbers always stay true), user-chosen north axis
   and view quadrant, per-type fitting symbols, one square leadered callout
   style for both material items and pipe cut pieces, weld dots, BOM, cut
   list, table-overflow

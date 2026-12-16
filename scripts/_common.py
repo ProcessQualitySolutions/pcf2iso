@@ -13,6 +13,7 @@ deliverable" is a mechanical check and not just a rule in the spec.
 
 from __future__ import annotations
 
+import argparse
 import csv
 import sys
 from pathlib import Path
@@ -108,6 +109,31 @@ def collect_pcf_files(args: list[str]) -> list[Path]:
     if not out:
         raise SystemExit("no .pcf files found")
     return out
+
+
+def _drawing_scale(value: str) -> float:
+    scale = float(value)
+    if not 0.8 <= scale <= 1.25:
+        raise argparse.ArgumentTypeError("must be between 0.8 and 1.25")
+    return scale
+
+
+def add_render_style_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--line-weight-scale", type=_drawing_scale, metavar="FACTOR",
+                        help="drawing stroke multiplier, 0.8–1.25 (default 1.0)")
+    parser.add_argument("--dimension-font-scale", type=_drawing_scale, metavar="FACTOR",
+                        help="dimension text multiplier, 0.8–1.25 (default 1.0)")
+    parser.add_argument("--group-cuts-by-length", action="store_true", default=None,
+                        help="group interchangeable cut pieces and show quantities")
+    parser.add_argument("--dimension-style", choices=("auto", "leader"),
+                        help="auto (default) or favor leadered dimensions; very short "
+                             "spans still use outside arrows")
+
+
+def render_style_overrides(args: argparse.Namespace) -> dict:
+    keys = ("line_weight_scale", "dimension_font_scale", "dimension_style",
+            "group_cuts_by_length")
+    return {key: getattr(args, key) for key in keys if getattr(args, key) is not None}
 
 
 def resolve_render_options(pcf_path: Path, cli_overrides: dict) -> RenderOptions:
@@ -213,12 +239,15 @@ def write_cuts_csv(result, doc, path: Path) -> Path:
               "cut_length", "cut_length_text", "raw_length", "length_source",
               "direction", "end1_connection", "end1_joins", "end1_weld_gap",
               "end2_connection", "end2_joins", "end2_weld_gap", "uci"]
+    labels = result.drawing_cut_labels
+    if labels is not None:
+        fields.append("drawing_cut")
     with open(path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(fields)
         for piece in sorted(result.cut_pieces, key=lambda p: -p.cut_length):
             e1, e2 = piece.end1_info, piece.end2_info
-            writer.writerow([
+            row = [
                 piece.label, piece.item_code or "", piece.description or "",
                 piece.spool or "", piece.pipeline, piece.nps,
                 round(piece.cut_length, 4), piece.cut_length_text(units),
@@ -228,7 +257,10 @@ def write_cuts_csv(result, doc, path: Path) -> Path:
                 e2.connection if e2 else "", e2.adjacent if e2 else "",
                 e2.weld_gap if e2 and e2.weld_gap is not None else "",
                 piece.uci or "",
-            ])
+            ]
+            if labels is not None:
+                row.append(labels.get(piece.comp_index, piece.label))
+            writer.writerow(row)
     return path
 
 
