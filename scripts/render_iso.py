@@ -27,8 +27,10 @@ future drawing and for the weld positions exported to weld tracking.
 
 Scale: drawings are schematic (NOT TO SCALE) by default -- pipe runs are
 compressed/stretched into a readable range and the sheet is stamped NOT TO
-SCALE bottom-left. This warps only the picture; cut lengths, BOM totals and
-dimension text always come from the true model. --to-scale disables it for
+SCALE bottom-left. If a valve still fits too small, the renderer tries a
+fitting-first layout; if necessary the drawing asks for a review or split.
+This warps only the picture; cut lengths, BOM totals and dimension text
+always come from the true model. --to-scale disables it for
 a render (or set "not_to_scale": false in project.json for the whole job).
 
 Skew: piping that is flat to the ground but runs on a 45/135/225/315-degree
@@ -65,6 +67,8 @@ import argparse
 from pathlib import Path
 
 from _common import (
+    add_render_style_flags,
+    render_style_overrides,
     collect_pcf_files,
     load_or_exit,
     parse_properties,
@@ -148,7 +152,7 @@ def main(argv=None) -> int:
                         help="which PCF axis is plant north (default from project.json, else Y)")
     parser.add_argument("--quadrant", choices=["NE", "NW", "SW", "SE"],
                         help="isometric viewing corner (default NE)")
-    parser.add_argument("--paper", choices=["tabloid", "a3", "letter", "a4"],
+    parser.add_argument("--paper", choices=["tabloid", "tabloid-portrait", "a3", "letter", "a4"],
                         help="sheet size (default tabloid = 11x17)")
     parser.add_argument("--logo", metavar="PATH", help="company logo image")
     parser.add_argument("--project", help="PROJECT title-block field")
@@ -167,6 +171,8 @@ def main(argv=None) -> int:
                              "(e.g. \"LINE SPEC=CS150\"); repeatable; MERGES "
                              "into the project's standing properties")
     parser.add_argument("--no-dims", action="store_true", help="skip dimension callouts")
+    parser.add_argument("--hide-weld-summary", action="store_true",
+                        help="hide the printed weld count only; BOM, marks and CSV stay unchanged")
     parser.add_argument("--peer", action="append", metavar="PATH",
                         help="extra .pcf files or directories to resolve "
                              "continuation callouts against, without "
@@ -205,6 +211,7 @@ def main(argv=None) -> int:
                         help="visual skew of flat 45/135/225/315-degree runs, "
                              "which a strict isometric draws vertically on top "
                              "of the risers (default 10; 0 = strict isometric)")
+    add_render_style_flags(parser)
     args = parser.parse_args(argv)
 
     files = collect_pcf_files(args.paths)
@@ -223,6 +230,7 @@ def main(argv=None) -> int:
         "notes": args.note,
         "properties": parse_properties(args.properties),
         "show_dimensions": False if args.no_dims else None,
+        "show_weld_summary": False if args.hide_weld_summary else None,
         "detect_ffw": True if args.detect_ffw else None,
         "spool_key": args.spool_key.strip().upper() if args.spool_key else None,
         "balloon_spread": balloon_spread,
@@ -233,6 +241,7 @@ def main(argv=None) -> int:
         "skew_deg": args.skew_deg,
     }
     overrides = {k: v for k, v in overrides.items() if v is not None}
+    overrides.update(render_style_overrides(args))
 
     out_dir = Path(args.out_dir) if args.out_dir else None
     loaded = [(path, load_or_exit(path)) for path in files]
@@ -255,9 +264,12 @@ def main(argv=None) -> int:
     for path, doc in loaded:
         per_file = dict(overrides)
         per_file["continuations"] = cont_map.get(path.stem, [])
-        result, (pdf_path, csv_path, dims_path, bom_path, cuts_path) = render_artifacts(
-            doc, path, per_file, out_dir
-        )
+        try:
+            result, (pdf_path, csv_path, dims_path, bom_path, cuts_path) = render_artifacts(
+                doc, path, per_file, out_dir
+            )
+        except ValueError as exc:
+            parser.error(f"{path.name}: {exc}")
         print(f"{path.name}:")
         print(f"  drawing  {pdf_path}")
         print(f"  welds    {csv_path} ({len(result.welds)} welds)")

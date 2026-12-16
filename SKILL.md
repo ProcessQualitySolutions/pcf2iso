@@ -418,6 +418,42 @@ Merging warns NOT ADJACENT with the actual gap distance when models don't
 touch -- relay that warning to the user, it usually means they picked the
 wrong files. Unit mismatches refuse to merge.
 
+`render_iso.py --hide-weld-summary` hides the printed weld tally (shown by default). Weld marks, the weld CSV, and the component BOM remain. Explicit weld records are not BOM material rows.
+
+When the cut list does not fit, the drawing points to continuation pages in the same PDF. Long notes wrap in a clear corner or continue within that PDF; weld coordinates always refer to the first drawing page.
+
+## Group identical cut pieces (optional)
+
+Use `--group-cuts-by-length` with `render_iso.py` or `process_pcf.py`
+(including `--express`) to show CUT, NPS, LENGTH and QTY. Identical
+unbranched pieces from the same stock and pipeline, with matching end
+preparations, share the first group's drawing cut label. Distinct stock,
+unknown ends and branch-bearing pieces remain separate. The per-piece
+cut CSV keeps original labels and adds a trailing `drawing_cut` column
+to map them to the printed group. Grouping is off by default and the default
+CSV schema is unchanged. If the PDF needs continuation pages, both commands
+report its page count and why it continued; weld coordinates always refer to page 1.
+
+## Optional drawing styles
+
+The current style is the default. Both `render_iso.py` and `process_pcf.py`
+accept these independent, per-run overrides:
+
+- `--line-weight-scale 1.2`: multiply main drawing strokes (range 0.8–1.25).
+- `--dimension-font-scale 0.9`: multiply dimension text only (range 0.8–1.25).
+  The dimension planner uses the adjusted text size when placing labels.
+- `--dimension-style leader`: use leadered values rather than inline text
+  when arrows fit; short dimensions still use outside arrows. `auto`
+  preserves the current span-based behavior.
+
+These change the drawing, not model dimensions, weld coordinates, or material
+quantities. Title/BOM typesetting, weld-dot sizes and fitting geometry stay
+fixed. The flags are not saved to project settings.
+
+Starting points:
+- Fine pen: `--line-weight-scale 0.85 --dimension-font-scale 0.9`
+- Field print: `--line-weight-scale 1.2 --dimension-font-scale 1.15 --dimension-style leader`
+
 ## Not to scale by default
 
 Drawings render schematic: each visual pipe/nipple span is clamped into a
@@ -425,9 +461,14 @@ readable range (8-70 mm on the page) and the sheet is stamped **NOT TO
 SCALE** bottom-left. This is *rendering only* -- cut-piece lengths,
 dimension callout values, BOM totals, and the weld CSV's world coordinates
 are always computed from the true model and never change; only the picture
-is stretched or compressed for readability. `render_iso.py --to-scale`
-disables it for one render; `"not_to_scale": false` in project.json makes
-true-scale the job default; `--nts-min-mm` / `--nts-max-mm` tune the range.
+is stretched or compressed for readability. Both `render_iso.py` and
+`process_pcf.py` (including `--express`) accept `--to-scale` or
+`--not-to-scale` for one run. Use `"not_to_scale": false` in project.json
+to make true-scale the job default. `--nts-min-mm` and `--nts-max-mm`
+tune the schematic range for that run; they do not enable schematic mode
+by themselves. These flags do not save changes to project.json. Review
+render warnings in the text output or each rendered sheet's `warnings`
+array in `--json` output.
 If a user asks why a short nipple looks long (or a long run looks short),
 this is the answer -- point them at the printed dimensions.
 
@@ -545,6 +586,21 @@ QCDatabase**, that is the tracking system's layer to lay out (it owns the
 balloons now); re-rendering will not move them. You can still improve
 legibility of the *drawing* itself with a different `--quadrant` or paper
 size, then re-run step 3 and re-create the items.
+
+## 11×17 portrait for dense tall headers
+
+Try `render_iso.py ... --paper tabloid-portrait` for a tall vertical
+header with tightly spaced branches. This keeps the same 11×17 stock and
+font sizes, but gives the station labels more vertical room. The existing
+`tabloid` default remains landscape. To set portrait for a whole job, use
+`init_project.py ... --paper tabloid-portrait`; subsequent
+`process_pcf.py` runs inherit the `paper` value from `project.json`.
+
+Check the print at actual size, and make sure all callouts and tables
+remain legible. A page orientation change intentionally recalculates
+page X/Y in the weld-position CSV without moving the welds in model space.
+Register the new PDF and its matching CSV together; do not reuse old
+landscape overlay coordinates on portrait.
 
 ## Continuation callouts name the next DRAWING, not the next spool
 

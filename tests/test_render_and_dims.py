@@ -2009,3 +2009,160 @@ def test_skewed_run_still_gets_a_visible_span():
     drawn = [math.dist(proj.page(a), proj.page(b)) for a, b in skewed]
     assert max(drawn) >= 8.0        # the group reaches the readable band
     assert max(drawn) <= 70.0       # ...without overflowing it
+
+
+def test_hide_weld_summary_changes_only_printed_total(example_doc, tmp_path, monkeypatch):
+    from pcf.render import _Canvas
+
+    text_calls = []
+    text = _Canvas.text
+
+    def capture(self, point, label, *args, **kwargs):
+        text_calls.append(label)
+        return text(self, point, label, *args, **kwargs)
+
+    monkeypatch.setattr(_Canvas, "text", capture)
+    standard = render_pdf(example_doc, tmp_path / "normal.pdf")
+    standard_text = text_calls[:]
+    text_calls.clear()
+    hidden = render_pdf(
+        example_doc, tmp_path / "hidden.pdf", RenderOptions(show_weld_summary=False)
+    )
+    totals = [label for label in standard_text if label.startswith("WELDS - ")]
+    assert totals
+    assert text_calls == [label for label in standard_text if label not in totals]
+    assert hidden.welds == standard.welds
+    assert hidden.bom == standard.bom
+    assert hidden.callouts == standard.callouts
+
+
+def test_drawing_styles_preserve_model_outputs_and_adjust_dimension_layout(example_doc, tmp_path):
+    from pcf.render import _Canvas, _plan_dim_geometry
+
+    pdf = fpdf.FPDF()
+    pdf.add_page()
+    standard = _Canvas(pdf)
+    bold = _Canvas(pdf, line_weight_scale=1.2, dimension_font_scale=1.15,
+                   dimension_style="leader")
+    bold.line((0, 0), (1, 1), width=0.4)
+    assert pdf.line_width == pytest.approx(0.48)
+    a, b, direction = (10.0, 10.0), (100.0, 10.0), (0.0, -1.0)
+    normal_dim = _plan_dim_geometry(standard, a, b, direction, 8, "2'-3")
+    bold_dim = _plan_dim_geometry(bold, a, b, direction, 8, "2'-3")
+    assert normal_dim["style"] == "inline"
+    assert bold_dim["style"] == "leader"
+    assert bold_dim["text_box"][2] > normal_dim["text_box"][2]
+    short = _plan_dim_geometry(bold, a, (11.0, 10.0), direction, 8, "1")
+    assert short["style"] == "outside"
+
+    before = render_pdf(example_doc, tmp_path / "standard.pdf")
+    after = render_pdf(
+        example_doc, tmp_path / "styled.pdf",
+        RenderOptions(line_weight_scale=1.2, dimension_font_scale=1.15,
+                      dimension_style="leader"),
+    )
+    assert after.welds == before.welds
+    assert after.bom == before.bom
+    assert after.cut_pieces == before.cut_pieces
+    assert after.dimensions == before.dimensions
+
+
+@pytest.mark.parametrize("options", [
+    {"line_weight_scale": 1.26},
+    {"dimension_font_scale": float("nan")},
+    {"dimension_style": "unknown"},
+])
+def test_invalid_style_rejects_without_rendering(example_doc, tmp_path, options):
+    path = tmp_path / "invalid.pdf"
+    with pytest.raises(ValueError):
+        render_pdf(example_doc, path, RenderOptions(**options))
+    assert not path.exists()
+
+
+def test_cut_continuations_and_notes_conserve_printed_rows(example_doc, tmp_path, monkeypatch):
+    import re
+    from dataclasses import replace
+    from pcf import render as renderer
+
+    build = renderer.build_cutlist
+    original = build(example_doc)
+    cuts = [replace(original[i % len(original)], label=f"ROW{i:03}")
+            for i in range(155)]
+    monkeypatch.setattr(renderer, "build_cutlist", lambda doc: cuts)
+
+    calls = []
+    row_labels = []
+    write = fpdf.FPDF.text
+
+    def record(pdf, x, y, text, *args, **kwargs):
+        calls.append((pdf.page_no(), text))
+        if re.fullmatch(r"ROW\d{3}", text) and (pdf.page_no() > 1 or x > 300):
+            row_labels.append(text)
+        return write(pdf, x, y, text, *args, **kwargs)
+
+    monkeypatch.setattr(fpdf.FPDF, "text", record)
+    notes = [f"QUALITYNOTE{i:03} preserve this complete note" for i in range(100)]
+    result = render_pdf(
+        example_doc, tmp_path / "continuations.pdf",
+        RenderOptions(drawing_no="DWG-42", revision="7", notes=notes),
+    )
+    assert not result.cut_truncated
+    assert not any("CUT LIST truncated" in w for w in result.warnings)
+    pagination = [w for w in result.warnings if w.startswith("Multi-page isometric:")]
+    assert len(pagination) == 1
+    assert "cut list and drawing notes continuation" in pagination[0]
+    assert "weld coordinates refer to page 1" in pagination[0]
+    assert "--group-cuts-by-length" in pagination[0]
+    assert (1, "CUT LIST CONTINUED ON PAGE 2") in calls
+    cut_pages = [page for page, text in calls if text == "CUT LIST CONTINUATION"]
+    assert cut_pages and cut_pages == list(range(2, max(cut_pages) + 1))
+    assert (1, f"NOTES CONTINUED ON PAGE {max(cut_pages)+1}") in calls
+    assert any("DWG-42  |  REV 7  |  DRAWING ON PAGE 1" in text for _, text in calls)
+    assert row_labels == [c.label for c in sorted(cuts, key=lambda c: -c.cut_length)]
+    printed_notes = [int(m[1]) for _, text in calls if (m := re.search(r"QUALITYNOTE(\d{3})", text))]
+    assert printed_notes == list(range(100))
+    assert [(page, title) for page, title in calls if title.startswith("WELDS - ")] == [
+        (1, "WELDS - FW: 1  SW: 4")
+    ]
+
+
+def test_long_notes_wrap_without_truncating_unbroken_identifiers(example_doc, tmp_path, monkeypatch):
+    calls = []
+    write = fpdf.FPDF.text
+
+    def record(pdf, x, y, text, *args, **kwargs):
+        calls.append((pdf.page_no(), text))
+        return write(pdf, x, y, text, *args, **kwargs)
+
+    monkeypatch.setattr(fpdf.FPDF, "text", record)
+    identifier = "A" * 230 + "QAENDMARK"
+    render_pdf(example_doc, tmp_path / "wrap.pdf", RenderOptions(notes=[identifier]))
+    chunks = [(page, text) for page, text in calls if text.startswith("AAAAAAAA")]
+    assert len(chunks) > 1
+    assert "".join(text for _, text in chunks) == identifier
+    assert all(page == 1 for page, _ in chunks)
+
+
+def test_grouped_cut_rows_are_conservative_and_deterministic(example_doc):
+    from dataclasses import replace
+    from pcf.cutlist import BranchInfo, EndInfo, build_cutlist
+    from pcf.render import _group_cut_rows
+
+    piece = build_cutlist(example_doc)[0]
+    bw, sw = EndInfo("BW", None, None, None), EndInfo("SW", None, None, None)
+    base = replace(piece, item_code="6", nps='3/4"', cut_length=6.75,
+                   end1_info=bw, end2_info=sw, branches=[])
+    variants = [{}, {"cut_length": 6.75 - 1e-8, "end1_info": sw, "end2_info": bw},
+                {"cut_length": 6.751}, {"end2_info": bw}, {"item_code": "7"},
+                {"nps": '1"'}, {"item_code": None},
+                {"branches": [BranchInfo("Branch", 1.0, '1"', 2.0, "UP")]},
+                {"pipeline": "OTHER"}, {"description": "Different stock"}]
+    cuts = [replace(base, comp_index=i, label=f"X{i}", **changes)
+            for i, changes in enumerate(variants)]
+    comps = [(example_doc.real_components()[0], "")] * len(cuts)
+    groups, labels = _group_cut_rows(cuts, comps, example_doc.units_coords)
+    assert len(groups) == len(cuts) - 1
+    assert [(s.label, q) for s, q in groups if q > 1] == [("X0", 2)]
+    assert labels[0] == labels[1] == "X0"
+    assert cuts[1].label == "X1"
+    assert sum(q for _, q in groups) == len(cuts)

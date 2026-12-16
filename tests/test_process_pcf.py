@@ -235,3 +235,142 @@ def test_legacy_split_key_config_still_means_key_mode(
     assert out["scheme"]["type"] == "key"
     assert out["scheme"]["decided_by"] == "project"
     assert [s["value"] for s in out["files"][0]["sheets"]] == ["SP-1", "SP-2"]
+
+
+@pytest.mark.parametrize("express", [False, True])
+def test_scale_flags_override_project_for_this_run_only(
+        tmp_path, example_path, capsys, monkeypatch, express):
+    pytest.importorskip("fpdf")
+    import pcf
+
+    root, target = _make_project(tmp_path, example_path)
+    config_path = root / "project.json"
+    config = json.loads(config_path.read_text())
+    config["not_to_scale"] = False
+    config_path.write_text(json.dumps(config))
+
+    seen = []
+    render = pcf.render_pdf
+
+    def capture(doc, path, options):
+        seen.append((options.not_to_scale, options.nts_min_mm, options.nts_max_mm))
+        return render(doc, path, options)
+
+    monkeypatch.setattr(pcf, "render_pdf", capture)
+    mode = ["--express"] if express else ["--apply"]
+    argv = [target, "--json", "--split", "none", *mode]
+    _run(capsys, *argv)
+    _run(capsys, *argv, "--not-to-scale", "--nts-min-mm", 12, "--nts-max-mm", 45)
+    _run(capsys, *argv, "--to-scale")
+    _run(capsys, *argv)
+    assert seen == [(False, 8.0, 70.0), (True, 12.0, 45.0),
+                    (False, 8.0, 70.0), (False, 8.0, 70.0)]
+    after = json.loads(config_path.read_text())
+    assert after["not_to_scale"] is False
+    assert "nts_min_mm" not in after and "nts_max_mm" not in after
+
+
+def test_scale_flags_are_mutually_exclusive(example_path, capsys):
+    import process_pcf
+
+    with pytest.raises(SystemExit) as exc:
+        process_pcf.main([str(example_path), "--not-to-scale", "--to-scale"])
+    assert exc.value.code == 2
+    assert "not allowed with argument" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flags", [
+    ["--nts-min-mm", "nan"], ["--nts-max-mm", "inf"],
+    ["--nts-min-mm", "0"], ["--nts-min-mm", "50", "--nts-max-mm", "20"],
+    ["--nts-min-mm", "71"],
+])
+def test_invalid_scale_ranges_do_not_write_sheets(
+        tmp_path, example_path, capsys, flags):
+    import process_pcf
+
+    root, target = _make_project(tmp_path, example_path, stamp_spools=True)
+    with pytest.raises(SystemExit) as exc:
+        process_pcf.main([str(target), "--express", "--key", "SPOOL-IDENTIFIER", *flags])
+    output = capsys.readouterr()
+    assert "not-to-scale targets must be finite" in output.out + output.err + str(exc.value)
+    assert not list((root / "working").iterdir())
+    assert not list((root / "drawings").iterdir())
+
+
+def test_explicit_true_scale_ignores_schematic_range(tmp_path, example_path, capsys):
+    pytest.importorskip("fpdf")
+    _, target = _make_project(tmp_path, example_path)
+    result = _run(capsys, target, "--json", "--to-scale", "--nts-max-mm", "nan")
+    assert result["status"] == "ok"
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_reports_render_warnings(tmp_path, example_path, capsys, monkeypatch, as_json):
+    pytest.importorskip("fpdf")
+    import pcf
+    import process_pcf
+
+    _, target = _make_project(tmp_path, example_path)
+    render = pcf.render_pdf
+
+    def warn(doc, path, options):
+        result = render(doc, path, options)
+        result.warnings.append("Example review warning")
+        return result
+
+    monkeypatch.setattr(pcf, "render_pdf", warn)
+    if as_json:
+        out = _run(capsys, target, "--json")
+        assert out["files"][0]["warnings"] == ["Example review warning"]
+    else:
+        assert process_pcf.main([str(target)]) == 0
+        assert f"{target.name}: warning: Example review warning" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mode", ["--apply", "--express"])
+def test_style_flags_are_passed_to_renderer_but_not_saved(
+        tmp_path, example_path, capsys, monkeypatch, mode):
+    pytest.importorskip("fpdf")
+    import pcf
+
+    root, target = _make_project(tmp_path, example_path)
+    seen = []
+    render = pcf.render_pdf
+
+    def capture(doc, path, options):
+        seen.append((options.line_weight_scale, options.dimension_font_scale,
+                     options.dimension_style))
+        return render(doc, path, options)
+
+    monkeypatch.setattr(pcf, "render_pdf", capture)
+    args = [target, "--json", "--split", "none", mode]
+    assert _run(capsys, *args, "--line-weight-scale", 1.2,
+                "--dimension-font-scale", 1.15, "--dimension-style", "leader")["status"] == "ok"
+    assert _run(capsys, *args)["status"] == "ok"
+    assert seen == [(1.2, 1.15, "leader"), (1.0, 1.0, "auto")]
+    config = json.loads((root / "project.json").read_text())
+    assert not {"line_weight_scale", "dimension_font_scale", "dimension_style"} & config.keys()
+
+
+@pytest.mark.parametrize("mode", ["--apply", "--express"])
+def test_grouped_cut_exports_keep_original_per_piece_data(
+        tmp_path, example_path, capsys, mode):
+    pytest.importorskip("fpdf")
+    root, target = _make_project(tmp_path, example_path)
+    csv_path = root / "drawings" / f"{target.stem}_cuts.csv"
+    args = [target, "--json", "--split", "none", mode]
+    assert _run(capsys, *args)["status"] == "ok"
+    original_bytes = csv_path.read_bytes()
+    with csv_path.open(newline="") as f:
+        original = list(csv.DictReader(f))
+    out = _run(capsys, *args, "--group-cuts-by-length")
+    assert out["status"] == "ok"
+    assert not any("Multi-page isometric:" in w for w in out["files"][0]["warnings"])
+    with csv_path.open(newline="") as f:
+        reader = csv.DictReader(f)
+        assert reader.fieldnames[-1] == "drawing_cut"
+        grouped = list(reader)
+    assert [row.pop("drawing_cut") for row in grouped]
+    assert grouped == original
+    assert _run(capsys, *args)["status"] == "ok"
+    assert csv_path.read_bytes() == original_bytes

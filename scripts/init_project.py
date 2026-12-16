@@ -64,7 +64,7 @@ def main(argv=None) -> int:
                         choices=["Y", "X", "Y-decreasing", "X-decreasing"])
     parser.add_argument("--quadrant", default="NE", choices=["NE", "NW", "SW", "SE"])
     parser.add_argument("--paper", default="tabloid",
-                        choices=["tabloid", "a3", "letter", "a4"],
+                        choices=["tabloid", "tabloid-portrait", "a3", "letter", "a4"],
                         help="sheet size (default tabloid = 11x17)")
     parser.add_argument("--logo", metavar="PATH")
     parser.add_argument("--company", action="append", metavar="LINE",
