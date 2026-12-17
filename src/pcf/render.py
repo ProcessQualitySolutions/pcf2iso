@@ -1275,13 +1275,17 @@ def render_pdf(
     # captured here so the weld-map upload has something to anchor to.
     welds = derive_welds(doc, detect_ffw=options.detect_ffw,
                          spool_key=options.spool_key)
+    outlet_frames = _olet_outlet_weld_frames(welds, comps, anchors, olet_header_pts,
+                                        projector, geometry.model_tolerance(doc))
     weld_positions: list[WeldPosition] = []
     weld_dots: list[Vec2] = []
     for weld in welds:
-        dot = projector.page(weld.xyz)
+        frame = outlet_frames.get(weld.number)
+        dot = frame[0] if frame and options.not_to_scale else projector.page(weld.xyz)
         weld_dots.append(dot)
         canvas.weld_boxes.append((dot[0] - 1.2, dot[1] - 1.2, 2.4, 2.4))
-        _draw_weld_symbol(canvas, projector, weld, dot)
+        _draw_weld_symbol(canvas, projector, weld, dot,
+                          outlet_axes=frame[1:] if frame else None)
         nps = format_nps(bore_to_nps(weld.bore, doc.units_bore)) if weld.bore else "?"
         weld_positions.append(WeldPosition(
             number=weld.number, label=weld.label, joint=weld.joint, nps=nps,
@@ -1296,7 +1300,7 @@ def render_pdf(
     # ---- spool labels + field-weld tags (hybrid mode) ----------------------
     if options.spool_key:
         _draw_spool_annotations(canvas, projector, comps, anchors, doc,
-                                options.spool_key, welds, draw_centre)
+                                options.spool_key, welds, draw_centre, weld_dots=weld_dots)
 
     # ---- notes (before dims/callouts so both route around the block) -------
     notes_in_appendix = bool(options.notes) and not _draw_notes(
@@ -1469,12 +1473,12 @@ def _draw_spool_annotations(canvas: _Canvas, proj: Projector,
                             comps: list[tuple[Component, str]],
                             anchors: dict[int, Vec2], doc: PcfDocument,
                             spool_key: str, welds: list[Weld],
-                            draw_centre: Vec2) -> None:
+                            draw_centre: Vec2, *, weld_dots: list[Vec2] | None = None) -> None:
     """Label each spool region and tag every inter-spool joint "F.W.".
 
     The dashed-outline labels distinguish spool ids from the square material
     callouts; the F.W. tags declare on the sheet face the field welds that
-    the welds CSV declares in its notes column. Weld dots never move.
+    the welds CSV declares in its notes column. Tags follow the rendered weld.
     """
     spool_of = component_spools(doc, spool_key)
     groups: dict[str, list[int]] = {}
@@ -1521,10 +1525,10 @@ def _draw_spool_annotations(canvas: _Canvas, proj: Projector,
         if _v2_len(_v2_sub(anchor, edge)) > 1.0:
             canvas.dashed(edge, anchor, width=0.2, dash=0.9)
 
-    for weld in welds:
+    for i, weld in enumerate(welds):
         if weld.notes != "Field Weld":
             continue
-        dot = proj.page(weld.xyz)
+        dot = weld_dots[i] if weld_dots is not None else proj.page(weld.xyz)
         canvas.pdf.set_font("Helvetica", size=6)
         w = canvas.pdf.get_string_width("F.W.") + 1.6
         h = 3.2
@@ -2949,6 +2953,46 @@ _OLET_RISE_MM = 1.7     # along the branch: how far it stands off the header
 _OLET_BASE_MM = 0.9     # clearance from the header centreline (the weld dot)
 
 
+def _olet_header_axis(proj: Projector, outward: Vec2, header: Vec2 | None) -> Vec2:
+    along = _v2_norm(header) if header else (0.0, 0.0)
+    return _iso_cross_dir(proj, outward) if along == (0.0, 0.0) else along
+
+
+def _olet_outlet_weld_frames(welds: list[Weld], comps: list[tuple[Component, str]],
+                        anchors: dict[int, Vec2], headers: dict[int, tuple[Vec3, Vec3]],
+                        proj: Projector, tolerance: float
+                        ) -> dict[int, tuple[Vec2, Vec2, Vec2]]:
+    """Pair a unique modeled weld joint and olet outlet within each line.
+
+    The frame is (drawn outer face, outward branch direction, header direction).
+    Pair in model space; crossing or coincident marks in page space must never
+    be used to infer topology. Competing joints or outlets remain unmodified.
+    """
+    outlets = {}
+    for i, (comp, line) in enumerate(comps):
+        if (i in anchors and classify(comp.type) == "OLET"
+                and comp.branch1_points and comp.centre_points):
+            root = comp.centre_points[0].xyz
+            branch = comp.branch1_points[0].xyz
+            out = _v2_norm(_v2_sub(proj.page(branch), proj.page(root)))
+            if out == (0.0, 0.0):
+                continue
+            run = headers.get(id(comp))
+            header = _v2_sub(proj.page(run[1]), proj.page(run[0])) if run else None
+            outlets[i] = (line, branch, (anchors[i], out, _olet_header_axis(proj, out, header)))
+
+    by_outlet: dict[int, list[Weld]] = {}
+    for weld in welds:
+        if weld.source == "set-on" or weld.joint not in ("SW", "BW", "FW"):
+            continue
+        matches = [i for i, (line, branch, _frame) in outlets.items()
+                   if line == weld.pipeline and geometry.dist(weld.xyz, branch) <= tolerance]
+        if len(matches) == 1:
+            by_outlet.setdefault(matches[0], []).append(weld)
+    return {matched[0].number: outlets[i][2]
+            for i, matched in by_outlet.items() if len(matched) == 1}
+
+
 def _draw_olet(canvas: _Canvas, proj: Projector, centre: Vec2, branch: Vec2,
                header: Vec2 | None, branch_connected: bool = True) -> Vec2:
     """A weldolet/sockolet/thredolet: a boss sitting on the header.
@@ -2979,16 +3023,18 @@ def _draw_olet(canvas: _Canvas, proj: Projector, centre: Vec2, branch: Vec2,
     if out == (0.0, 0.0):
         canvas.circle(centre, 0.8, width=0.3)
         return centre
-    along = _v2_norm(header) if header else (0.0, 0.0)
-    if along == (0.0, 0.0):
-        along = _iso_cross_dir(proj, out)
+    along = _olet_header_axis(proj, out, header)
 
     # Stand the boss clear of the weld dot at its root: the weld pass stamps
     # a 0.9 mm filled dot on the header centreline here, and a box sharing
     # that edge is half swallowed by it.
-    base = _v2_add(centre, _v2_scale(out, _OLET_BASE_MM))
+    # On a small to-scale branch, leave real projected space to the joint
+    # rather than drawing the fixed schematic boss beyond its outlet.
+    depth = _OLET_BASE_MM + _OLET_RISE_MM
+    fraction = min(1.0, .72 * _v2_len(_v2_sub(branch, centre)) / depth) if branch_connected else 1.0
+    base = _v2_add(centre, _v2_scale(out, _OLET_BASE_MM * fraction))
     half = _v2_scale(along, _OLET_HALF_MM)
-    rise = _v2_scale(out, _OLET_RISE_MM)
+    rise = _v2_scale(out, _OLET_RISE_MM * fraction)
     root_a, root_b = _v2_add(base, half), _v2_sub(base, half)
     top_a, top_b = _v2_add(root_a, rise), _v2_add(root_b, rise)
     canvas.polyline([root_a, top_a, top_b, root_b], width=0.45, close=True)
@@ -3005,7 +3051,7 @@ _SW_ARM_MM = 1.3        # along the run: the socket depth
 
 
 def _draw_weld_symbol(canvas: _Canvas, proj: Projector, weld: Weld,
-                      dot: Vec2) -> None:
+                      dot: Vec2, *, outlet_axes: tuple[Vec2, Vec2] | None = None) -> None:
     """The symbol for one weld, chosen by joint type.
 
     A butt weld is a filled dot -- the whole joint is the circumference, and
@@ -3020,17 +3066,20 @@ def _draw_weld_symbol(canvas: _Canvas, proj: Projector, weld: Weld,
     and letting them into ``canvas.segments`` would start perturbing
     dimension placement on drawings that are otherwise unchanged.
     """
-    if weld.joint != "SW" or weld.insert_toward is None:
+    if weld.joint != "SW" or (weld.insert_toward is None and outlet_axes is None):
         canvas.dot(dot, r=0.9)
         return
 
-    # Along-run direction, measured on the page so the NTS warp and skew are
-    # already baked in, pointing at the member that goes into the socket.
-    along = _v2_norm(_v2_sub(proj.page(weld.insert_toward), dot))
-    if along == (0.0, 0.0):
-        canvas.dot(dot, r=0.9)
-        return
-    across = _iso_cross_dir(proj, along)
+    if outlet_axes is not None:
+        # Match the boss's plane, not the generic closest iso cross axis.
+        along, across = outlet_axes
+    else:
+        # Project the insertion side so NTS warp and skew are already applied.
+        along = _v2_norm(_v2_sub(proj.page(weld.insert_toward), dot))
+        if along == (0.0, 0.0):
+            canvas.dot(dot, r=0.9)
+            return
+        across = _iso_cross_dir(proj, along)
     half = _SW_SPINE_MM / 2
     spine_a = _v2_add(dot, _v2_scale(across, half))
     spine_b = _v2_add(dot, _v2_scale(across, -half))
