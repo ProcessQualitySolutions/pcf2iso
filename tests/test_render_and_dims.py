@@ -2204,3 +2204,78 @@ def test_boxed_callout_never_silently_hides_unplaceable_content(example_doc, tmp
     result = render_pdf(example_doc, tmp_path / "crowded.pdf")
     assert result.callouts
     assert any("boxed callout(s) could not avoid adjacent marks" in w for w in result.warnings)
+
+
+@pytest.mark.parametrize("quadrant", ["NE", "SW"])
+@pytest.mark.parametrize("joint", ["SW", "BW"])
+def test_olet_socket_plane_gap_and_registered_welds(tmp_path, monkeypatch, quadrant, joint):
+    import math
+    from pcf import load
+    from pcf import render as renderer
+
+    source = tmp_path / "sockolet.pcf"
+    source.write_text(f"""UNITS-BORE INCH
+UNITS-CO-ORDS INCH
+PIPELINE-REFERENCE MAIN
+PIPE
+    END-POINT 0 0 0 2 BW
+    END-POINT 0 0 40 2 BW
+    ITEM-CODE 1
+SOCKOLET
+    CENTRE-POINT 0 0 20
+    BRANCH1-POINT 2 0 20 0.75 {joint}
+    SKEY SK{joint}
+    ITEM-CODE 2
+WELD
+    END-POINT 2 0 20 0.75 {joint}
+    END-POINT 2 0 20 0.75 {joint}
+    SKEY WW{joint}
+PIPE
+    END-POINT 2 0 20 0.75 {joint}
+    END-POINT 9 0 20 0.75 BW
+    ITEM-CODE 3
+PIPELINE-REFERENCE OTHER
+WELD
+    END-POINT 2 0 20 0.75 SW
+    END-POINT 2 0 20 0.75 SW
+    SKEY WWSW
+PIPE
+    END-POINT 2 0 20 0.75 SW
+    END-POINT 2 10 20 0.75 BW
+    ITEM-CODE 4
+""")
+    doc = load(source)
+    calls = {}
+    draw = renderer._draw_weld_symbol
+
+    def record(canvas, proj, weld, dot, **kwargs):
+        calls[weld.pipeline, weld.joint] = (dot, kwargs["outlet_axes"], proj.page(weld.xyz))
+        return draw(canvas, proj, weld, dot, **kwargs)
+
+    monkeypatch.setattr(renderer, "_draw_weld_symbol", record)
+    def render(nts):
+        calls.clear()
+        result = render_pdf(doc, tmp_path / f"olet-{nts}.pdf",
+                            RenderOptions(not_to_scale=nts, quadrant=quadrant))
+        socket, axes, projected = calls["MAIN", joint]
+        other, other_axes, other_projected = calls["OTHER", "SW"]
+        assert other_axes is None and other == other_projected
+        out, across = axes
+        # Vertical header means the olet face and socket spine are vertical.
+        assert across[0] == pytest.approx(0)
+        assert abs(across[1]) == pytest.approx(1)
+        assert out[0] != 0
+        face = next(c for c in result.callouts if c.item == "2")
+        pipe_weld = next(w for w in result.welds if w.pipeline == "MAIN" and w.joint == joint)
+        assert (pipe_weld.x_mm, pipe_weld.y_mm) == tuple(round(v, 2) for v in socket)
+        assert (pipe_weld.world_x, pipe_weld.world_y, pipe_weld.world_z) == (2, 0, 20)
+        gap = math.dist((face.anchor_x_mm, face.anchor_y_mm), socket)
+        assert gap < .01 if nts else gap > .1
+        assert math.dist(socket, projected) > .1 if nts else socket == projected
+        return result
+
+    nts, scaled = render(True), render(False)
+    assert [(w.world_x, w.world_y, w.world_z, w.joint, w.pipeline) for w in nts.welds] == [
+        (w.world_x, w.world_y, w.world_z, w.joint, w.pipeline) for w in scaled.welds]
+    assert nts.bom == scaled.bom
+    assert nts.cut_pieces == scaled.cut_pieces
