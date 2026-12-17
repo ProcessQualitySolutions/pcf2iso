@@ -2166,3 +2166,41 @@ def test_grouped_cut_rows_are_conservative_and_deterministic(example_doc):
     assert labels[0] == labels[1] == "X0"
     assert cuts[1].label == "X1"
     assert sum(q for _, q in groups) == len(cuts)
+
+
+def test_boxed_callout_retries_an_obscuring_local_layout(monkeypatch):
+    from pcf.render import _Canvas, _boxes_overlap, _draw_callout_box
+
+    pdf = fpdf.FPDF()
+    pdf.add_page()
+    canvas = _Canvas(pdf, bounds=(5, 5, 100, 100))
+    canvas.label_boxes.extend([(48, 48, 6, 6), (56, 42, 10, 5)])
+
+    def force_local_conflict(anchor, width, height, *_args, **kw):
+        x, y = (51, 51)
+        if kw.get("expanded"):
+            return original(anchor, width, height, *_args, **kw)
+        return (x, y), (x - width / 2, y - height / 2, width, height), 0.0
+
+    original = canvas._best_placement
+    monkeypatch.setattr(canvas, "_best_placement", force_local_conflict)
+    anchor, _ = _draw_callout_box(canvas, (40, 51), "4", (20, 51))
+    assert anchor == (40, 51)
+    assert not canvas.crowded_callouts
+    assert all(not _boxes_overlap(canvas.label_boxes[-1], other, 0.45)
+               for other in canvas.label_boxes[:-1])
+
+
+def test_boxed_callout_never_silently_hides_unplaceable_content(example_doc, tmp_path, monkeypatch):
+    from pcf import render as renderer
+
+    draw = renderer._draw_callouts
+
+    def cover_drawing(canvas, *args, **kwargs):
+        canvas.label_boxes.append(canvas.bounds)
+        return draw(canvas, *args, **kwargs)
+
+    monkeypatch.setattr(renderer, "_draw_callouts", cover_drawing)
+    result = render_pdf(example_doc, tmp_path / "crowded.pdf")
+    assert result.callouts
+    assert any("boxed callout(s) could not avoid adjacent marks" in w for w in result.warnings)
