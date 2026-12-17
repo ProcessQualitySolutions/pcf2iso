@@ -882,6 +882,7 @@ class _Canvas:
         self.dimension_style = dimension_style
         self.pdf = pdf
         self.label_boxes: list[tuple[float, float, float, float]] = []
+        self.crowded_callouts: list[str] = []
         # Solid geometry drawn so far; dimension placement scores candidate
         # positions against these segments to pick the least-colliding side.
         self.segments: list[tuple[Vec2, Vec2]] = []
@@ -1050,7 +1051,7 @@ class _Canvas:
 
     def _best_placement(self, anchor: Vec2, w: float, h: float, away_from: Vec2,
                         min_leader: float, avoid_geometry: bool,
-                        clearance: float,
+                        clearance: float, *, expanded: bool = False,
                         ) -> tuple[Vec2, tuple[float, float, float, float], float]:
         """The sweep behind ``place_label``, without committing the box.
 
@@ -1064,10 +1065,11 @@ class _Canvas:
         step = 2.5 * self.spread
 
         # Angular offsets from `outward`, nearest first, alternating sides.
+        n_angles = 12 if expanded else 6
         angles = [0.0]
-        for k in range(1, 7):
-            angles.extend((k * math.pi / 6, -k * math.pi / 6))
-        rings = [leader + r * step * 1.6 for r in range(4)]
+        for k in range(1, n_angles + 1):
+            angles.extend((k * math.pi / n_angles, -k * math.pi / n_angles))
+        rings = [leader + r * step * 1.6 for r in range(9 if expanded else 4)]
 
         # Cost of *wanting* a candidate, independent of what it collides with:
         # short leaders and small angles off outward are preferred.
@@ -1089,6 +1091,9 @@ class _Canvas:
                          outward[0] * sa + outward[1] * ca)
             candidate = self._clamp(_v2_add(anchor, _v2_scale(direction, dist)), w, h)
             box = (candidate[0] - w / 2, candidate[1] - h / 2, w, h)
+            if expanded and any(_boxes_overlap(box, other, 0.45)
+                                for other in self.label_boxes + self.weld_boxes):
+                continue
             score = 5.0 * sum(1 for other in self.label_boxes
                               if _boxes_overlap(box, other, self.pad))
             if avoid_geometry:
@@ -1124,6 +1129,9 @@ class _Canvas:
             if best is None or score < best_score:
                 best, best_box, best_score = candidate, box, score
 
+        if expanded and best is None:
+            # Signal exhaustion without inventing a readable candidate.
+            return anchor, (anchor[0] - w / 2, anchor[1] - h / 2, w, h), math.inf
         assert best is not None and best_box is not None
         return best, best_box, best_score
 
@@ -1353,6 +1361,11 @@ def render_pdf(
                                   bom_rows, pipe_labels, draw_centre,
                                   every_instance=options.balloon_every_instance,
                                   weld_dots=weld_dots)
+
+    if canvas.crowded_callouts:
+        items = ", ".join(dict.fromkeys(canvas.crowded_callouts))
+        warnings.append(f"{len(canvas.crowded_callouts)} boxed callout(s) could not avoid "
+                        f"adjacent marks ({items}); review at print size or split the sheet")
 
     # ---- furniture ----------------------------------------------------------
     _draw_border(canvas, page_w, page_h, border)
@@ -3283,6 +3296,27 @@ def _draw_callout_box(canvas: _Canvas, anchor: Vec2, label: str,
                                  min_leader=_CALLOUT_LEADER_MM,
                                  avoid_geometry=True,
                                  clearance=_CALLOUT_CLEARANCE_MM)
+    # Keep the ordinary search unchanged unless its final white knockout
+    # would cover an existing annotation/weld mark. In that case try a
+    # bounded finer search for a non-overlapping box before drawing any ink.
+    chosen_box = canvas.label_boxes.pop()
+    if any(_boxes_overlap(chosen_box, other, 0.45)
+           for other in canvas.label_boxes + canvas.weld_boxes):
+        candidates = []
+        for foot in options or [anchor]:
+            alt, alt_box, score = canvas._best_placement(
+                foot, side, side, draw_centre, _CALLOUT_LEADER_MM, True,
+                _CALLOUT_CLEARANCE_MM, expanded=True,
+            )
+            if math.isfinite(score):
+                candidates.append((score + _crowding_cost(foot, occupied or []),
+                                   foot, alt, alt_box))
+        if candidates:
+            _, anchor, pos, chosen_box = min(candidates, key=lambda item: item[0])
+        else:
+            canvas.crowded_callouts.append(label)
+    canvas.label_boxes.append(chosen_box)
+
     # Leader to the box *edge*, so the run of it is visible rather than
     # buried under the knockout, then the box over the top of it.
     edge = _box_edge_toward(pos, anchor, side, side)

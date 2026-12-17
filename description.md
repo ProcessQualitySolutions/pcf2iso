@@ -1,6 +1,6 @@
 ---
 name: pcf2isometric
-version: 0.2.0
+version: 0.3.0
 license: MIT
 requires: [fpdf2]
 ---
@@ -10,7 +10,10 @@ CAD export folder. Produces single-line isometric PDFs with dimensions, a bill
 of materials, a cut list and weld symbols, plus weld CSVs with page x/y
 coordinates in millimetres from the top-left corner. Supports not-to-scale
 drawing layout without changing measured cut lengths, optional grouped cuts,
-and a warning if tables or notes spill onto more than one page. Includes a
+and a warning if tables or notes spill onto more than one page. On crowded
+drawings, it looks for a clear placement before drawing a callout that
+would hide another callout or weld mark, and warns if no clear placement
+is found. Includes a
 Python PCF library; fpdf2 is required for PDF rendering only.
 
 When to use: a user asks to turn a .pcf file into a piping iso or PDF, get
