@@ -454,6 +454,41 @@ Starting points:
 - Fine pen: `--line-weight-scale 0.85 --dimension-font-scale 0.9`
 - Field print: `--line-weight-scale 1.2 --dimension-font-scale 1.15 --dimension-style leader`
 
+## Fabrication allowances, jacketed piping, and title-block revisions (v0.3.1)
+
+`render_iso.py` (and `cut_lengths.py` for the cut-length flags) also supports:
+
+- `--ffw-as-shop`: relabel `FIELD_FIT` (`WF`) welds as `SW` (shop welds) while
+  leaving regular field welds as `FW`. Changes the weld label only -- does not
+  disable `--ffw-allow`, which still checks the underlying field-fit flag.
+- `--ffw-allow <IN>`: add `<IN>` inches (e.g. `6`) to a pipe's cut length for
+  each end at a field-fit weld, tag that end `FFW` in the cut list (`ENDS`
+  column and `_cuts.csv`), and add `NOTE: ALL FFW INCLUDE +<IN>" IN CUT LENGTH`
+  to the drawing notes. Sheet 1 leg dimensions stay true model lengths.
+- `--sw-pullback <IN>`: subtract `<IN>` inches (e.g. `0.125`) from a pipe's
+  cut length for each socket-weld end (unless that end is already tagged `FFW`)
+  and tag that end `SW` in the cut list.
+- `--jacket <J.pcf>`: overlay a jacket piping PCF onto the core spool sheet.
+  Reads ONLY pipeline 0 of `<J.pcf>` (ignoring any second `*-CORE-REF` copy of
+  the core), draws the jacket under the core as a shaded band with tapered caps
+  and filled olet wedges, appends `[JACKET]` BOM rows after core rows, and
+  dimensions consecutive `OLET C-C` spacing along each jacket section.
+- `--rev-desc <TEXT>`, `--date <YYYY-MM-DD>`, and repeatable
+  `--rev-row "NO|DESC|BY|DATE"`: populate the title-block revision table
+  (alongside `--project` / `--job`). `--date` formats as `MM/DD/YY`; passing
+  `--rev-row` replaces the default single revision row.
+
+## Benchmark / training visual simulation flags (DO NOT USE IN PRODUCTION)
+
+> **Production agents must NOT pass these flags on real fabrication or shop
+> drawings.** They intentionally degrade or strip standard isometric drafting
+> cues solely to create harder training and benchmarking data.
+
+- `--show-iso-grid`: draw a faint isometric grid behind the piping (lighter
+  than dimension markups) to simulate grid-paper / hand-drawn sketches.
+- `--hide-weld-symbols`: omit drawn weld marks from the PDF while still
+  recording every weld's exact coordinates in `_welds.csv` for ground truth.
+
 ## Not to scale by default
 
 Drawings render schematic: each visual pipe/nipple span is clamped into a

@@ -237,8 +237,8 @@ def write_cuts_csv(result, doc, path: Path) -> Path:
     units = doc.units_coords
     fields = ["cut", "item_code", "description", "spool", "pipeline", "nps",
               "cut_length", "cut_length_text", "raw_length", "length_source",
-              "direction", "end1_connection", "end1_joins", "end1_weld_gap",
-              "end2_connection", "end2_joins", "end2_weld_gap", "uci"]
+              "direction", "end1_connection", "end1_tag", "end1_joins", "end1_weld_gap",
+              "end2_connection", "end2_tag", "end2_joins", "end2_weld_gap", "uci"]
     labels = result.drawing_cut_labels
     if labels is not None:
         fields.append("drawing_cut")
@@ -252,9 +252,11 @@ def write_cuts_csv(result, doc, path: Path) -> Path:
                 piece.spool or "", piece.pipeline, piece.nps,
                 round(piece.cut_length, 4), piece.cut_length_text(units),
                 round(piece.raw_length, 4), piece.length_source, piece.direction,
-                e1.connection if e1 else "", e1.adjacent if e1 else "",
+                e1.connection if e1 else "", e1.end_tag if e1 else "",
+                e1.adjacent if e1 else "",
                 e1.weld_gap if e1 and e1.weld_gap is not None else "",
-                e2.connection if e2 else "", e2.adjacent if e2 else "",
+                e2.connection if e2 else "", e2.end_tag if e2 else "",
+                e2.adjacent if e2 else "",
                 e2.weld_gap if e2 and e2.weld_gap is not None else "",
                 piece.uci or "",
             ]

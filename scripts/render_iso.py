@@ -159,6 +159,10 @@ def main(argv=None) -> int:
     parser.add_argument("--job", help="JOB title-block field")
     parser.add_argument("--drawing-no", help="DRAWING NO. override (default: file stem)")
     parser.add_argument("--revision", help="REV field (default 0)")
+    parser.add_argument("--rev-desc", help="revision description shown beside REV (e.g. 'DRAFT FOR REVIEW')")
+    parser.add_argument("--date", help="title-block date override (ISO YYYY-MM-DD or display string; default today)")
+    parser.add_argument("--rev-row", action="append", metavar="NO|DESC|BY|DATE",
+                        help="explicit revision table row; repeatable (replaces single REV note)")
     parser.add_argument("--requirement", action="append", metavar="TEXT",
                         help="quality/requirements note; repeatable")
     parser.add_argument("--note", action="append", metavar="TEXT",
@@ -188,6 +192,27 @@ def main(argv=None) -> int:
                              "spool_key applies automatically)")
     parser.add_argument("--detect-ffw", action="store_true",
                         help="also derive field-fit welds at bare touching joints")
+    parser.add_argument("--ffw-as-shop", action="store_true",
+                        help="print FIELD_FIT (WF) welds as SW instead of FFW while leaving "
+                             "FW as FW (does not disable --ffw-allow)")
+    parser.add_argument("--ffw-allow", type=float, default=None, metavar="IN",
+                        help="add IN inches to pipe cut length for each end at a FIELD_FIT "
+                             "weld, tag FFW in the cut list, and add the FFW allowance note "
+                             "(sheet leg dimensions stay true model lengths)")
+    parser.add_argument("--sw-pullback", type=float, default=None, metavar="IN",
+                        help="subtract IN inches from pipe cut length for each socket-weld "
+                             "end (unless already FFW) and tag SW in the cut list")
+    parser.add_argument("--jacket", metavar="JACKET.pcf",
+                        help="jacket PCF (pipeline 0 only) overlaid as a shaded band with "
+                             "tapered caps, filled olet wedges, trailing jacket BOM rows, "
+                             "and olet centre-to-centre dimensions")
+    parser.add_argument("--show-iso-grid", action="store_true",
+                        help="[BENCHMARK/TRAINING ONLY -- do not use on production shop drawings] "
+                             "draw faint isometric grid lines behind piping to simulate grid paper")
+    parser.add_argument("--hide-weld-symbols", action="store_true",
+                        help="[BENCHMARK/TRAINING ONLY -- do not use on production shop drawings] "
+                             "omit drawn weld symbols on the PDF to simulate un-dotted/hand-drawn "
+                             "sheets (_welds.csv coordinates are still captured)")
     parser.add_argument("--balloon-spread", type=float, metavar="FACTOR",
                         help="absolute balloon spacing factor (1.0 default, 0.4-3.0)")
     parser.add_argument("--spread-welds", action="count", default=0,
@@ -226,12 +251,21 @@ def main(argv=None) -> int:
         "job": args.job,
         "drawing_no": args.drawing_no,
         "revision": args.revision,
+        "rev_desc": args.rev_desc,
+        "date": args.date,
+        "rev_rows": args.rev_row,
         "requirements": args.requirement,
         "notes": args.note,
         "properties": parse_properties(args.properties),
         "show_dimensions": False if args.no_dims else None,
         "show_weld_summary": False if args.hide_weld_summary else None,
         "detect_ffw": True if args.detect_ffw else None,
+        "ffw_as_shop": True if args.ffw_as_shop else None,
+        "ffw_allow_in": args.ffw_allow,
+        "sw_pullback_in": args.sw_pullback,
+        "jacket_path": args.jacket,
+        "show_iso_grid": True if args.show_iso_grid else None,
+        "hide_weld_symbols": True if args.hide_weld_symbols else None,
         "spool_key": args.spool_key.strip().upper() if args.spool_key else None,
         "balloon_spread": balloon_spread,
         "not_to_scale": (False if args.to_scale

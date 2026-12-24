@@ -24,9 +24,9 @@ from dataclasses import dataclass, field
 
 from . import geometry
 from .model import Component, PcfDocument, Point
-from .skeys import classify
+from .skeys import classify, joint_from_skey
 from .units import bore_to_nps, coord_to_inch_factor, format_feet_inches, format_nps
-from .welds import _is_gap_coupling
+from .welds import _is_gap_coupling, _weld_category
 
 
 @dataclass
@@ -35,6 +35,9 @@ class EndInfo:
     adjacent: str | None            # description of what the pipe joins
     adjacent_type: str | None
     weld_gap: float | None          # native units; gap modelled at this end
+    is_ffw: bool = False            # meets a FIELD_FIT (WF / "field fit") weld
+    is_sw: bool = False             # socket-weld end (pipe or mating fitting port)
+    end_tag: str = ""               # printed cut-list end tag ("FFW", "SW", ...)
 
 
 @dataclass
@@ -85,12 +88,18 @@ def _end_info(
     adjacent = None
     adjacent_type = None
     weld_gap = None
+    is_ffw = False
+    is_sw = (end.connection_type == "SW")
+
     # Walk through any weld/gap-coupling at this end to the real neighbour.
     for other_idx in sorted(graph.neighbours(pipe_idx)):
         other = comps[other_idx]
-        touching = any(end.distance_to(op) <= tolerance for op in other.connection_points())
-        if not touching:
+        touching_pts = [op for op in other.connection_points()
+                        if end.distance_to(op) <= tolerance]
+        if not touching_pts:
             continue
+        if any(op.connection_type == "SW" for op in touching_pts):
+            is_sw = True
         if classify(other.type) == "WELD":
             eps = other.end_points
             if len(eps) >= 2:
@@ -98,11 +107,44 @@ def _end_info(
                 weld_gap = gap if gap > 1e-9 else 0.0
             else:
                 weld_gap = 0.0
+            if _weld_category(other)[0] == "FFW":
+                is_ffw = True
+            if joint_from_skey(other.skey) == "SW" or "socket" in (other.description or "").lower():
+                is_sw = True
+            # Also check mating fitting on the far side of a zero/short weld record
+            for far_idx in sorted(graph.neighbours(other_idx)):
+                if far_idx == pipe_idx:
+                    continue
+                far = comps[far_idx]
+                if classify(far.type) in ("WELD", "CONNECTION", "MESSAGE"):
+                    continue
+                if any(op.connection_type == "SW" for op in far.connection_points()
+                       if any(op.distance_to(wp) <= tolerance for wp in other.connection_points())):
+                    is_sw = True
+                if joint_from_skey(far.skey) == "SW":
+                    is_sw = True
             continue
         if _is_gap_coupling(other, inch_factor):
             eps = other.end_points
             weld_gap = eps[0].distance_to(eps[1])
+            if _weld_category(other)[0] == "FFW":
+                is_ffw = True
+            if "socket" in (other.description or "").lower() or joint_from_skey(other.skey) == "SW":
+                is_sw = True
+            for far_idx in sorted(graph.neighbours(other_idx)):
+                if far_idx == pipe_idx:
+                    continue
+                far = comps[far_idx]
+                if classify(far.type) in ("WELD", "CONNECTION", "MESSAGE") or _is_gap_coupling(far, inch_factor):
+                    continue
+                if any(op.connection_type == "SW" for op in far.connection_points()
+                       if any(op.distance_to(wp) <= tolerance for wp in eps)):
+                    is_sw = True
+                if joint_from_skey(far.skey) == "SW":
+                    is_sw = True
             continue
+        if joint_from_skey(other.skey) == "SW":
+            is_sw = True
         if adjacent is None:
             adjacent = other.description or other.type
             adjacent_type = other.type
@@ -111,6 +153,8 @@ def _end_info(
         adjacent=adjacent,
         adjacent_type=adjacent_type,
         weld_gap=weld_gap,
+        is_ffw=is_ffw,
+        is_sw=is_sw,
     )
 
 
@@ -155,15 +199,31 @@ def _branches_on(
     return out
 
 
-def build_cutlist(doc: PcfDocument, *, extra_gap: float = 0.0) -> list[CutPiece]:
+def build_cutlist(
+    doc: PcfDocument,
+    *,
+    extra_gap: float = 0.0,
+    ffw_allow_in: float = 0.0,
+    sw_pullback_in: float = 0.0,
+) -> list[CutPiece]:
     """Compute cut pieces for every PIPE-class fabrication component.
 
     extra_gap: native-unit gap subtracted per end that has a zero-length
     WELD record (classic Isogen dialect). Leave at 0 when gaps are already
     modelled in the geometry (the default and the dominant dialect).
+    ffw_allow_in: inches added to cut length for each end meeting a FIELD_FIT
+    weld (independent of --ffw-as-shop), tagging that end "FFW".
+    sw_pullback_in: inches subtracted from cut length for each socket-weld end
+    (unless that end is already marked FFW), tagging that end "SW".
     """
+    if ffw_allow_in < 0:
+        raise ValueError("ffw_allow_in must be non-negative")
+    if sw_pullback_in < 0:
+        raise ValueError("sw_pullback_in must be non-negative")
     inch_factor = coord_to_inch_factor(doc.units_coords)
     tolerance = geometry.model_tolerance(doc)
+    ffw_allow_native = ffw_allow_in / inch_factor if ffw_allow_in else 0.0
+    sw_pullback_native = sw_pullback_in / inch_factor if sw_pullback_in else 0.0
 
     comps: list[Component] = []
     pipeline_of: list[str] = []
@@ -213,6 +273,29 @@ def build_cutlist(doc: PcfDocument, *, extra_gap: float = 0.0) -> list[CutPiece]
                 if info.weld_gap is not None and info.weld_gap <= 1e-9:
                     cut_length -= extra_gap
                     length_source = "geometry-minus-gap"
+
+        if (ffw_allow_native or sw_pullback_native) and length_source != "cut-piece-length":
+            adj_tags = []
+            for info in (info1, info2):
+                if ffw_allow_native and info.is_ffw:
+                    cut_length += ffw_allow_native
+                    info.end_tag = "FFW"
+                    adj_tags.append("ffw")
+                elif sw_pullback_native and info.is_sw:
+                    cut_length = max(0.0, cut_length - sw_pullback_native)
+                    info.end_tag = "SW"
+                    adj_tags.append("sw")
+                elif info.is_ffw:
+                    info.end_tag = "FFW"
+                elif info.is_sw:
+                    info.end_tag = "SW"
+            if adj_tags:
+                if "ffw" in adj_tags and "sw" in adj_tags:
+                    length_source = "ffw-allowance+sw-pullback"
+                elif "ffw" in adj_tags:
+                    length_source = "ffw-allowance"
+                else:
+                    length_source = "sw-pullback"
 
         bore = end1.bore if end1.bore is not None else comp.bore
         nps = format_nps(bore_to_nps(bore, doc.units_bore)) if bore is not None else "?"

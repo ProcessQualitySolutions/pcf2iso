@@ -36,6 +36,10 @@ def main(argv=None) -> int:
     parser.add_argument("paths", nargs="+", help=".pcf files or directories")
     parser.add_argument("--extra-gap", type=float, default=0.0, metavar="G",
                         help="gap (native units) subtracted per zero-length-weld end")
+    parser.add_argument("--ffw-allow", type=float, default=0.0, metavar="IN",
+                        help="inches added to cut length for each end meeting a FIELD_FIT weld")
+    parser.add_argument("--sw-pullback", type=float, default=0.0, metavar="IN",
+                        help="inches subtracted from cut length for each socket-weld end (unless FFW)")
     parser.add_argument("--csv", metavar="PATH", help="also write a CSV cut list")
     parser.add_argument("--json", action="store_true", help="emit JSON to stdout")
     args = parser.parse_args(argv)
@@ -44,7 +48,9 @@ def main(argv=None) -> int:
     for path in collect_pcf_files(args.paths):
         doc = load_or_exit(path)
         factor = coord_to_inch_factor(doc.units_coords)
-        pieces = build_cutlist(doc, extra_gap=args.extra_gap)
+        pieces = build_cutlist(doc, extra_gap=args.extra_gap,
+                               ffw_allow_in=args.ffw_allow,
+                               sw_pullback_in=args.sw_pullback)
 
         if not args.json:
             print(f"\n=== {path} ({len(pieces)} cut pieces, units {doc.units_coords})")

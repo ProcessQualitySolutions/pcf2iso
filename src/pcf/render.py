@@ -64,6 +64,8 @@ from .continuations import Continuation
 from .cutlist import CutPiece, build_cutlist
 from .dims import (DEFAULT_OFFSET_MM, Dimension, flange_face,
                    infer_dimensions, load_sidecar, merge_with_sidecar)
+from .jacket import (draw_jacket_underlay, jacket_olet_dimensions,
+                     load_jacket_document)
 from .model import Component, PcfDocument, Point
 from .skeys import (classify, filter_symbol, is_annotation_symbol, is_blind_flange,
                     is_instrument_valve, is_slip_on_flange, is_weld_coupling,
@@ -162,6 +164,18 @@ class RenderOptions:
     line_weight_scale: float = 1.0
     dimension_font_scale: float = 1.0
     dimension_style: str = "auto"  # auto | leader
+    # Field-fit & socket-weld fabrication options (v0.3.1)
+    ffw_as_shop: bool = False
+    ffw_allow_in: float = 0.0
+    sw_pullback_in: float = 0.0
+    jacket_path: str | None = None
+    # Title-block revision metadata
+    rev_desc: str = ""
+    rev_rows: list[str] = field(default_factory=list)
+    # Benchmark / training-only visual simulation flags (do not enable on
+    # production shop drawings).
+    show_iso_grid: bool = False
+    hide_weld_symbols: bool = False
 
 
 @dataclass
@@ -1249,6 +1263,20 @@ def render_pdf(
     draw_centre = (draw_region[0] + draw_region[2] / 2,
                    draw_region[1] + draw_region[3] / 2)
 
+    # ---- optional isometric paper grid (benchmark/training only) ----------
+    if options.show_iso_grid:
+        _draw_iso_grid(canvas, draw_region)
+
+    # ---- optional jacketed piping underlay (drawn under core piping) ------
+    jdoc: PcfDocument | None = None
+    jcomps: list[tuple[Component, str]] = []
+    if options.jacket_path:
+        jdoc = load_jacket_document(options.jacket_path)
+        for pl in jdoc.pipelines:
+            for c in pl.real_components():
+                jcomps.append((c, pl.reference))
+        draw_jacket_underlay(canvas, projector, comps, jdoc)
+
     # ---- symbol pass -----------------------------------------------------
     flange_face_pts, planes, flanged_ports = _assembly_planes(doc, projector)
     olet_header_pts = _olet_header_points(doc)
@@ -1273,8 +1301,13 @@ def render_pdf(
     # The numbered balloons are drawn as an overlay layer by the weld-tracking
     # system, not on the sheet -- but every weld's page position is still
     # captured here so the weld-map upload has something to anchor to.
-    welds = derive_welds(doc, detect_ffw=options.detect_ffw,
-                         spool_key=options.spool_key)
+    if options.ffw_as_shop:
+        welds = derive_welds(doc, detect_ffw=options.detect_ffw,
+                             spool_key=options.spool_key,
+                             ffw_as_shop=True)
+    else:
+        welds = derive_welds(doc, detect_ffw=options.detect_ffw,
+                             spool_key=options.spool_key)
     outlet_frames = _olet_outlet_weld_frames(welds, comps, anchors, olet_header_pts,
                                         projector, geometry.model_tolerance(doc))
     weld_positions: list[WeldPosition] = []
@@ -1283,9 +1316,10 @@ def render_pdf(
         frame = outlet_frames.get(weld.number)
         dot = frame[0] if frame and options.not_to_scale else projector.page(weld.xyz)
         weld_dots.append(dot)
-        canvas.weld_boxes.append((dot[0] - 1.2, dot[1] - 1.2, 2.4, 2.4))
-        _draw_weld_symbol(canvas, projector, weld, dot,
-                          outlet_axes=frame[1:] if frame else None)
+        if not options.hide_weld_symbols:
+            canvas.weld_boxes.append((dot[0] - 1.2, dot[1] - 1.2, 2.4, 2.4))
+            _draw_weld_symbol(canvas, projector, weld, dot,
+                              outlet_axes=frame[1:] if frame else None)
         nps = format_nps(bore_to_nps(weld.bore, doc.units_bore)) if weld.bore else "?"
         weld_positions.append(WeldPosition(
             number=weld.number, label=weld.label, joint=weld.joint, nps=nps,
@@ -1303,8 +1337,20 @@ def render_pdf(
                                 options.spool_key, welds, draw_centre, weld_dots=weld_dots)
 
     # ---- notes (before dims/callouts so both route around the block) -------
-    notes_in_appendix = bool(options.notes) and not _draw_notes(
-        canvas, options.notes, draw_region, list(anchors.values())
+    effective_notes = list(options.notes)
+    if options.ffw_allow_in > 0:
+        allow_str = (f"{int(options.ffw_allow_in)}"
+                     if float(options.ffw_allow_in).is_integer()
+                     else f"{options.ffw_allow_in:g}")
+        ffw_note = f'NOTE: ALL FFW INCLUDE +{allow_str}" IN CUT LENGTH'
+        if ffw_note not in effective_notes:
+            effective_notes.append(ffw_note)
+    if jdoc is not None:
+        j_note = "SHADED BAND INDICATES JACKETED PIPING"
+        if j_note not in effective_notes:
+            effective_notes.append(j_note)
+    notes_in_appendix = bool(effective_notes) and not _draw_notes(
+        canvas, effective_notes, draw_region, list(anchors.values())
     )
 
     # ---- NOT TO SCALE stamp (registered early so callouts route around) ----
@@ -1336,6 +1382,17 @@ def render_pdf(
         dimensions = infer_dimensions(doc)
         if options.dims_sidecar:
             dimensions = merge_with_sidecar(dimensions, load_sidecar(options.dims_sidecar))
+        if jdoc is not None:
+            for idx_j, (p3a, p3b, jtext) in enumerate(jacket_olet_dimensions(jdoc), start=1):
+                dimensions.append(Dimension(
+                    id=f"jacket-olet-{idx_j}",
+                    kind="jacket",
+                    p_from=p3a,
+                    p_to=p3b,
+                    landmark_from="JACKET OLET",
+                    landmark_to="JACKET OLET",
+                    text=jtext,
+                ))
         for dim in dimensions:
             if dim.suppressed:
                 continue
@@ -1352,7 +1409,16 @@ def render_pdf(
 
     # ---- callouts -----------------------------------------------------------
     bom_rows = _build_bom(doc, comps)
-    cut_pieces = build_cutlist(doc)
+    if jdoc is not None and jcomps:
+        _append_jacket_bom(bom_rows, jdoc, jcomps)
+    if options.ffw_allow_in or options.sw_pullback_in:
+        cut_pieces = build_cutlist(
+            doc,
+            ffw_allow_in=options.ffw_allow_in,
+            sw_pullback_in=options.sw_pullback_in,
+        )
+    else:
+        cut_pieces = build_cutlist(doc)
     grouped = options.group_cuts_by_length and options.show_bom and options.show_cut_table
     if grouped:
         cut_rows, pipe_labels = _group_cut_rows(cut_pieces, comps, doc.units_coords)
@@ -1397,7 +1463,7 @@ def render_pdf(
         _draw_cut_appendix(canvas, remaining_cuts, doc, options, page_w, page_h, border,
                            grouped_cuts=grouped)
     if notes_in_appendix:
-        _draw_notes_appendix(canvas, options.notes, doc, options, page_w, page_h, border)
+        _draw_notes_appendix(canvas, effective_notes, doc, options, page_w, page_h, border)
 
     pages = pdf.page_no()
     if pages > 1:
@@ -1419,7 +1485,9 @@ def render_pdf(
                 cls=r["class"], qty=r["qty"], length_in=round(r["length_in"], 3),
                 weight=round(r["weight"], 3),
                 ucis=";".join(sorted(r["_ucis"])))
-        for r in sorted(bom_rows.values(), key=lambda r: _item_sort_key(r["item"]))
+        for r in sorted(bom_rows.values(),
+                        key=lambda r: (1 if r.get("role") == "jacket" else 0,
+                                       _item_sort_key(r["item"])))
     ]
 
     return RenderResult(
@@ -3638,7 +3706,8 @@ def _draw_bom_panel(canvas: _Canvas, bom_rows: dict, cut_rows: list[tuple[CutPie
     cursor += 3.4
     pdf.line(x, cursor, x + w, cursor)
 
-    rows = sorted(bom_rows.values(), key=lambda r: _item_sort_key(r["item"]))
+    rows = sorted(bom_rows.values(), key=lambda r: (1 if r.get("role") == "jacket" else 0,
+                                                    _item_sort_key(r["item"])))
     max_desc_chars = max(int((col_nps - col_desc) / 1.55), 8)
     for row in rows:
         if cursor > y + h - (30 if show_cut_table else 8):
@@ -3661,9 +3730,19 @@ def _draw_bom_panel(canvas: _Canvas, bom_rows: dict, cut_rows: list[tuple[CutPie
         canvas.text((x + w / 2, cursor + 2), "CUT LIST", size=7.0)
         cursor += 4.0
         pdf.set_font("Helvetica", size=5.5)
-        cut_cols = ((col_item, x + w * .22, x + w * .47, x + w * .85)
-                    if grouped_cuts else (col_item, col_desc, col_nps))
-        headings = ("CUT", "NPS", "LENGTH", "QTY") if grouped_cuts else ("CUT", "NPS", "LENGTH")
+        has_end_tags = any(
+            (p.end1_info and p.end1_info.end_tag) or (p.end2_info and p.end2_info.end_tag)
+            for p, _ in cut_rows
+        )
+        if grouped_cuts:
+            cut_cols = (col_item, x + w * .22, x + w * .47, x + w * .85)
+            headings = ("CUT", "NPS", "LENGTH", "QTY")
+        elif has_end_tags:
+            cut_cols = (col_item, col_desc, x + w * .43, x + w * .72)
+            headings = ("CUT", "NPS", "LENGTH", "ENDS")
+        else:
+            cut_cols = (col_item, col_desc, col_nps)
+            headings = ("CUT", "NPS", "LENGTH")
         for cx, heading in zip(cut_cols, headings):
             pdf.text(cx, cursor + 2.4, heading)
         cursor += 3.2
@@ -3674,7 +3753,15 @@ def _draw_bom_panel(canvas: _Canvas, bom_rows: dict, cut_rows: list[tuple[CutPie
                             "CUT LIST CONTINUED ON PAGE 2", size=6.0)
                 remaining_cuts = cut_rows[i:]
                 break
-            values = (piece.label, piece.nps, piece.cut_length_text(doc.units_coords), str(qty))
+            if grouped_cuts:
+                values = (piece.label, piece.nps, piece.cut_length_text(doc.units_coords), str(qty))
+            elif has_end_tags:
+                t1 = piece.end1_info.end_tag if piece.end1_info else ""
+                t2 = piece.end2_info.end_tag if piece.end2_info else ""
+                end_txt = f"{t1 or '-'}/{t2 or '-'}" if (t1 or t2) else ""
+                values = (piece.label, piece.nps, piece.cut_length_text(doc.units_coords), end_txt)
+            else:
+                values = (piece.label, piece.nps, piece.cut_length_text(doc.units_coords))
             for cx, value in zip(cut_cols, values):
                 pdf.text(cx, cursor + 2.6, value)
             cursor += 3.0
@@ -3808,19 +3895,25 @@ def _draw_title_block(canvas: _Canvas, doc: PcfDocument, options: RenderOptions,
     if len(doc.pipelines) > 3:
         pipeline_refs += f" (+{len(doc.pipelines) - 3})"
 
-    printed_date = options.date or _date.today().isoformat()
+    printed_date = (_format_us_date(options.date) if options.date
+                    else _date.today().isoformat())
+    rev_value = (f"{options.revision} - {options.rev_desc}"
+                 if options.rev_desc else str(options.revision))
     fields = [
         ("PROJECT", options.project), ("JOB", options.job),
         ("LINE", pipeline_refs),
         ("DRAWING NO.", options.drawing_no or (Path(doc.source_path).stem
                                                if doc.source_path else "")),
-        ("DATE", printed_date), ("REV", options.revision),
+        ("DATE", printed_date), ("REV", rev_value),
     ]
     # Split the width right of the logo between the two field columns and the
-    # optional DRAWING PROPERTIES / REQUIREMENTS list columns.
+    # optional DRAWING PROPERTIES / REQUIREMENTS / REVISIONS list columns.
+    rev_lines = _format_rev_rows(options.rev_rows)
     avail_w = w - logo_w - 4
-    n_lists = (1 if options.properties else 0) + (1 if options.requirements else 0)
-    fields_frac = {0: 1.0, 1: 0.64, 2: 0.5}[n_lists]
+    n_lists = ((1 if options.properties else 0)
+               + (1 if options.requirements else 0)
+               + (1 if rev_lines else 0))
+    fields_frac = {0: 1.0, 1: 0.64, 2: 0.50, 3: 0.42}[n_lists]
     col_w = avail_w * fields_frac / 2
     list_w = (avail_w * (1 - fields_frac) / n_lists) if n_lists else 0.0
     for n, (label, value) in enumerate(fields):
@@ -3833,7 +3926,7 @@ def _draw_title_block(canvas: _Canvas, doc: PcfDocument, options: RenderOptions,
         pdf.set_font("Helvetica", size=_SHEET_FONT)
         pdf.text(fx, fy + 3.4, _fit_text(pdf, str(value), col_w - 4))
 
-    # Drawing properties and requirements / quality notes on the right end.
+    # Drawing properties, requirements, and optional revision rows on the right end.
     list_x = fields_x + 2 * col_w + 4
     if options.properties:
         _draw_title_list(pdf, list_x, y, h, "DRAWING PROPERTIES",
@@ -3841,6 +3934,9 @@ def _draw_title_block(canvas: _Canvas, doc: PcfDocument, options: RenderOptions,
         list_x += list_w
     if options.requirements:
         _draw_title_list(pdf, list_x, y, h, "REQUIREMENTS", options.requirements)
+        list_x += list_w
+    if rev_lines:
+        _draw_title_list(pdf, list_x, y, h, "REVISIONS", rev_lines)
 
     if options.not_to_scale:
         canvas.text((x + w - 18, y + h - 2.0), "NOT TO SCALE", size=5.5)
@@ -3855,3 +3951,119 @@ def _draw_title_list(pdf, x: float, y: float, h: float, heading: str,
     pdf.set_font("Helvetica", size=5.2)
     for n, line in enumerate(lines[:6]):
         pdf.text(x, y + 7.5 + n * 3.0, str(line)[:60])
+
+
+def _format_us_date(raw: str) -> str:
+    """Format an ISO YYYY-MM-DD date string as MM/DD/YY; pass other strings through."""
+    text = str(raw).strip()
+    try:
+        dt = _date.fromisoformat(text)
+        return dt.strftime("%m/%d/%y")
+    except ValueError:
+        return text
+
+
+def _format_rev_rows(rev_rows: list[str]) -> list[str]:
+    """Format repeatable 'NO|DESC|BY|DATE' revision strings into compact lines."""
+    out: list[str] = []
+    for raw in rev_rows:
+        parts = [p.strip() for p in str(raw).split("|")]
+        if len(parts) >= 4:
+            out.append(f"R{parts[0]} {parts[1]} ({parts[2]}, {parts[3]})")
+        elif len(parts) >= 2:
+            out.append(" - ".join(p for p in parts if p))
+        elif parts and parts[0]:
+            out.append(parts[0])
+    return out
+
+
+def _append_jacket_bom(bom_rows: dict, jdoc: PcfDocument,
+                       jcomps: list[tuple[Component, str]]) -> None:
+    """Append jacket BOM rows after core rows with sequential item numbers."""
+    j_rows = _build_bom(jdoc, jcomps)
+    if not j_rows:
+        return
+    max_num = 0
+    for r in bom_rows.values():
+        try:
+            max_num = max(max_num, int(r["item"]))
+        except (TypeError, ValueError):
+            pass
+    next_num = max(max_num, len(bom_rows)) + 1
+    base_order = len(bom_rows)
+    for idx, row in enumerate(sorted(j_rows.values(), key=lambda r: _item_sort_key(r["item"]))):
+        row["role"] = "jacket"
+        row["order"] = base_order + idx
+        row["item"] = str(next_num)
+        next_num += 1
+        desc = row["description"]
+        if not desc.startswith("[JACKET]"):
+            row["description"] = f"[JACKET] {desc}"
+        bom_rows[("jacket", row["class"], row["item"], desc.lower())] = row
+
+
+def _clip_line_to_rect(
+    x0: float, y0: float, x1: float, y1: float,
+    rx0: float, ry0: float, rx1: float, ry1: float,
+) -> tuple[float, float, float, float] | None:
+    """Liang-Barsky clip of segment (x0, y0)-(x1, y1) to [rx0, rx1] x [ry0, ry1]."""
+    dx, dy = x1 - x0, y1 - y0
+    t0, t1 = 0.0, 1.0
+    for p, q in (
+        (-dx, x0 - rx0),
+        (dx, rx1 - x0),
+        (-dy, y0 - ry0),
+        (dy, ry1 - y0),
+    ):
+        if abs(p) < 1e-12:
+            if q < 0:
+                return None
+        else:
+            r = q / p
+            if p < 0:
+                if r > t1:
+                    return None
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return None
+                if r < t1:
+                    t1 = r
+    return (x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy)
+
+
+def _draw_iso_grid(canvas: _Canvas, region: tuple[float, float, float, float],
+                   spacing_mm: float = 8.5) -> None:
+    """Draw faint isometric (vertical + +/-30 deg) grid paper inside ``region``.
+
+    Strictly lighter than dimension markups (0.08 mm pale blue-gray vs solid
+    black 0.20+ mm dimensions). Benchmark/training simulation only.
+    """
+    rx, ry, rw, rh = region
+    rx1, ry1 = rx + rw, ry + rh
+    pdf = canvas.pdf
+    tan30 = math.tan(math.radians(30.0))
+    step_x = spacing_mm * math.cos(math.radians(30.0))
+
+    with pdf.local_context():
+        pdf.set_draw_color(216, 226, 238)
+        pdf.set_line_width(0.08)
+
+        # Vertical grid lines
+        x = rx + step_x
+        while x < rx1:
+            pdf.line(x, ry, x, ry1)
+            x += step_x
+
+        # +30 deg and -30 deg diagonal lines (y = c +/- tan30 * (x - rx))
+        y_span = rw * tan30
+        c = ry - y_span
+        while c <= ry1 + y_span:
+            seg1 = _clip_line_to_rect(rx, c, rx1, c + y_span, rx, ry, rx1, ry1)
+            if seg1 is not None:
+                pdf.line(*seg1)
+            seg2 = _clip_line_to_rect(rx, c, rx1, c - y_span, rx, ry, rx1, ry1)
+            if seg2 is not None:
+                pdf.line(*seg2)
+            c += spacing_mm

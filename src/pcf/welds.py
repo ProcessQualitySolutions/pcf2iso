@@ -66,6 +66,7 @@ class Weld:
     # which case notes carries the "Field Weld" declaration.
     spool: str = ""
     notes: str = ""
+    is_field_fit: bool = False
 
     @property
     def xyz(self) -> tuple[float, float, float]:
@@ -218,7 +219,11 @@ def component_spools(
 
 
 def derive_welds(
-    doc: PcfDocument, *, detect_ffw: bool = False, spool_key: str | None = None
+    doc: PcfDocument,
+    *,
+    detect_ffw: bool = False,
+    spool_key: str | None = None,
+    ffw_as_shop: bool = False,
 ) -> list[Weld]:
     inch_factor = coord_to_inch_factor(doc.units_coords)
     tolerance = geometry.model_tolerance(doc)
@@ -254,6 +259,9 @@ def derive_welds(
                 pos, gap, bore = cos[0].xyz, None, cos[0].bore
             joint = _explicit_joint(comp, last_skey)
             label, notes = _weld_category(comp)
+            is_ff = label == "FFW"
+            if is_ff and ffw_as_shop:
+                label = "SW"
             raw.append(((idx, 0), dict(
                 label=label, notes=notes, joint=joint, source="explicit",
                 x=pos[0], y=pos[1], z=pos[2], bore=bore,
@@ -262,6 +270,7 @@ def derive_welds(
                 neighbors=_neighbor_names(comps, graph, idx),
                 insert_toward=(_insert_toward(comps, graph, idx, comp)
                                if joint == "SW" else None),
+                is_field_fit=is_ff,
             )))
             continue
 
@@ -278,6 +287,9 @@ def derive_welds(
                 carried = joint_from_skey(last_skey)
                 joint = carried if carried in WELD_JOINT_TYPES else "BW"
             label, notes = _weld_category(comp)
+            is_ff = label == "FFW"
+            if is_ff and ffw_as_shop:
+                label = "SW"
             raw.append(((idx, 0), dict(
                 label=label, notes=notes, joint=joint, source="coupling",
                 x=pos[0], y=pos[1], z=pos[2], bore=eps[0].bore,
@@ -286,6 +298,7 @@ def derive_welds(
                 neighbors=_neighbor_names(comps, graph, idx),
                 insert_toward=(_insert_toward(comps, graph, idx, comp)
                                if joint == "SW" else None),
+                is_field_fit=is_ff,
             )))
             continue
 
@@ -328,11 +341,13 @@ def derive_welds(
                             continue
                         welds_positions.append(mid)
                         raw.append(((idx, 1), dict(
-                            label="FFW", joint="BW", source="proximity",
+                            label="SW" if ffw_as_shop else "FFW",
+                            joint="BW", source="proximity",
                             x=mid[0], y=mid[1], z=mid[2], bore=pt.bore, gap=None,
                             pipeline=pipeline_of[idx], description=None, uci=None,
                             neighbors=[comp.description or comp.type,
                                        other.description or other.type],
+                            is_field_fit=True,
                         )))
 
     raw.sort(key=lambda item: item[0])

@@ -13,6 +13,11 @@ from .dims import (
     sidecar_path,
     write_sidecar,
 )
+from .jacket import (
+    jacket_olet_dimensions,
+    jacket_sections,
+    load_jacket_document,
+)
 from .geometry import (
     ConnectivityGraph,
     bounding_box,
@@ -105,7 +110,7 @@ from .units import (
 )
 from .welds import Weld, component_spools, derive_welds
 
-__version__ = "0.1.0"
+__version__ = "0.3.1"
 
 __all__ = [
     "ARCHIVE_SUFFIXES",
@@ -131,8 +136,9 @@ __all__ = [
     "format_feet_inches",
     "format_nps", "infer_dimensions", "init_project", "is_archive",
     "is_sheet_pcf",
+    "jacket_olet_dimensions", "jacket_sections",
     "joint_from_skey",
-    "load", "load_config", "load_sidecar", "log_to_wiki",
+    "load", "load_config", "load_jacket_document", "load_sidecar", "log_to_wiki",
     "match_map_items", "merge_documents", "merge_with_sidecar",
     "model_tolerance", "open_ends", "options_are_trivial",
     "parse_document", "parse_point",
