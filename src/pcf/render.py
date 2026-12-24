@@ -3677,6 +3677,51 @@ def _group_cut_rows(pieces: list[CutPiece], comps, units: str
     return groups, labels
 
 
+def _wrap_cell_text(pdf, text: str, max_w_mm: float,
+                    max_lines: int = 3) -> list[str]:
+    """Wrap table-cell text cleanly within ``max_w_mm`` at the active font.
+
+    Breaks on spaces first and splits long unbroken tokens if needed so text
+    never bleeds into the adjacent column.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return [""]
+    limit = max(4.0, float(max_w_mm))
+    if pdf.get_string_width(raw) <= limit:
+        return [raw]
+
+    lines: list[str] = []
+    cur = ""
+    for word in raw.split():
+        candidate = f"{cur} {word}".strip() if cur else word
+        if pdf.get_string_width(candidate) <= limit:
+            cur = candidate
+            continue
+        if cur:
+            lines.append(cur)
+            cur = ""
+        if pdf.get_string_width(word) <= limit:
+            cur = word
+        else:
+            # Split an overly long unbroken token across lines.
+            chunk = ""
+            for ch in word:
+                if chunk and pdf.get_string_width(chunk + ch) > limit:
+                    lines.append(chunk)
+                    chunk = ch
+                else:
+                    chunk += ch
+            cur = chunk
+    if cur:
+        lines.append(cur)
+
+    if len(lines) > max_lines:
+        tail = " ".join(lines[max_lines - 1:])
+        lines = lines[:max_lines - 1] + [_fit_text(pdf, tail, limit)]
+    return lines or [""]
+
+
 def _draw_bom_panel(canvas: _Canvas, bom_rows: dict, cut_rows: list[tuple[CutPiece, int]],
                     welds: list[Weld], doc: PcfDocument,
                     x: float, y: float, w: float, h: float,
@@ -3693,12 +3738,26 @@ def _draw_bom_panel(canvas: _Canvas, bom_rows: dict, cut_rows: list[tuple[CutPie
     canvas.text((x + w / 2, cursor), "BILL OF MATERIALS", size=7.5)
     cursor += 2.0
 
+    rows = sorted(bom_rows.values(), key=lambda r: (1 if r.get("role") == "jacket" else 0,
+                                                    _item_sort_key(r["item"])))
+
     col_item = x + 1.5
-    col_desc = x + 9
-    col_nps = x + w - 22
-    col_qty = x + w - 9
+    col_nps = x + w - 22.0
+    col_qty = x + w - 9.5
 
     pdf.set_font("Helvetica", size=5.5)
+    max_pc_w = max(
+        [pdf.get_string_width("PC")]
+        + [pdf.get_string_width(str(r["item"])) for r in rows]
+    )
+    # Keep classic 7.5 mm first column for short item codes, expand for long codes
+    # while preserving at least 24 mm for DESCRIPTION (which wraps if squeezed).
+    bom_max_first_w = max(7.5, (col_nps - col_item) - 24.0 - 1.5)
+    bom_first_w = min(max(7.5, max_pc_w + 2.0), bom_max_first_w)
+    col_desc = col_item + bom_first_w
+    desc_col_w = max(12.0, col_nps - col_desc - 1.5)
+    pc_col_w = max(6.0, bom_first_w - 1.5)
+
     pdf.text(col_item, cursor + 2.4, "PC")
     pdf.text(col_desc, cursor + 2.4, "DESCRIPTION")
     pdf.text(col_nps, cursor + 2.4, "NPS")
@@ -3706,24 +3765,28 @@ def _draw_bom_panel(canvas: _Canvas, bom_rows: dict, cut_rows: list[tuple[CutPie
     cursor += 3.4
     pdf.line(x, cursor, x + w, cursor)
 
-    rows = sorted(bom_rows.values(), key=lambda r: (1 if r.get("role") == "jacket" else 0,
-                                                    _item_sort_key(r["item"])))
-    max_desc_chars = max(int((col_nps - col_desc) / 1.55), 8)
+    line_step = 2.6
+    row_pad = 0.4
     for row in rows:
-        if cursor > y + h - (30 if show_cut_table else 8):
+        pdf.set_font("Helvetica", size=5.5)
+        pc_lines = _wrap_cell_text(pdf, str(row["item"]), pc_col_w, max_lines=2)
+        desc_lines = _wrap_cell_text(pdf, row["description"], desc_col_w, max_lines=3)
+        n_lines = max(len(pc_lines), len(desc_lines))
+        row_h = n_lines * line_step + row_pad
+        if cursor + row_h > y + h - (30 if show_cut_table else 8):
             pdf.text(col_item, cursor + 2.6, "...")
             cursor += 3.0
             bom_truncated = True
             break
         qty = (format_feet_inches(row["length_in"]) if row["class"] == "PIPE"
                else str(row["qty"]))
-        desc = row["description"][:max_desc_chars]
-        pdf.set_font("Helvetica", size=5.5)
-        pdf.text(col_item, cursor + 2.6, str(row["item"]))
-        pdf.text(col_desc, cursor + 2.6, desc)
+        for li, txt in enumerate(pc_lines):
+            pdf.text(col_item, cursor + 2.6 + li * line_step, txt)
+        for li, txt in enumerate(desc_lines):
+            pdf.text(col_desc, cursor + 2.6 + li * line_step, txt)
         pdf.text(col_nps, cursor + 2.6, row["nps"])
         pdf.text(col_qty, cursor + 2.6, qty)
-        cursor += 3.0
+        cursor += row_h
 
     if show_cut_table and cut_rows:
         cursor += 3.0
@@ -3734,37 +3797,65 @@ def _draw_bom_panel(canvas: _Canvas, bom_rows: dict, cut_rows: list[tuple[CutPie
             (p.end1_info and p.end1_info.end_tag) or (p.end2_info and p.end2_info.end_tag)
             for p, _ in cut_rows
         )
+        max_cut_w = max(
+            [pdf.get_string_width("CUT")]
+            + [pdf.get_string_width(str(p.label)) for p, _ in cut_rows]
+        )
         if grouped_cuts:
-            cut_cols = (col_item, x + w * .22, x + w * .47, x + w * .85)
+            col_c4 = x + w - 9.5
+            col_c3 = col_c4 - 18.0
             headings = ("CUT", "NPS", "LENGTH", "QTY")
+            tail_cols = (col_c3, col_c4)
         elif has_end_tags:
-            cut_cols = (col_item, col_desc, x + w * .43, x + w * .72)
+            col_c4 = x + w - 16.5
+            col_c3 = col_c4 - 18.5
             headings = ("CUT", "NPS", "LENGTH", "ENDS")
+            tail_cols = (col_c3, col_c4)
         else:
-            cut_cols = (col_item, col_desc, col_nps)
+            col_c3 = col_nps
             headings = ("CUT", "NPS", "LENGTH")
+            tail_cols = (col_c3,)
+
+        # Adjustable CUT first column; preserve room for NPS (which wraps if squeezed).
+        cut_min_col2_w = 10.5
+        cut_max_first_w = max(7.5, (col_c3 - col_item) - cut_min_col2_w - 1.5)
+        cut_first_w = min(max(7.5, max_cut_w + 2.0), cut_max_first_w)
+        col_cut_nps = col_item + cut_first_w
+        cut_col1_w = max(6.0, cut_first_w - 1.5)
+        cut_col2_w = max(8.0, col_c3 - col_cut_nps - 1.5)
+        cut_cols = (col_item, col_cut_nps, *tail_cols)
+
         for cx, heading in zip(cut_cols, headings):
             pdf.text(cx, cursor + 2.4, heading)
         cursor += 3.2
         pdf.line(x, cursor, x + w, cursor)
         for i, (piece, qty) in enumerate(cut_rows):
-            if cursor > y + h - 12:
+            pdf.set_font("Helvetica", size=5.5)
+            cut_lines = _wrap_cell_text(pdf, str(piece.label), cut_col1_w, max_lines=2)
+            nps_lines = _wrap_cell_text(pdf, str(piece.nps), cut_col2_w, max_lines=2)
+            n_lines = max(len(cut_lines), len(nps_lines))
+            row_h = n_lines * line_step + row_pad
+            if cursor + row_h > y + h - 12:
                 canvas.text((x + w / 2, y + h - 6.5),
                             "CUT LIST CONTINUED ON PAGE 2", size=6.0)
                 remaining_cuts = cut_rows[i:]
                 break
             if grouped_cuts:
-                values = (piece.label, piece.nps, piece.cut_length_text(doc.units_coords), str(qty))
+                tail_vals = (piece.cut_length_text(doc.units_coords), str(qty))
             elif has_end_tags:
                 t1 = piece.end1_info.end_tag if piece.end1_info else ""
                 t2 = piece.end2_info.end_tag if piece.end2_info else ""
                 end_txt = f"{t1 or '-'}/{t2 or '-'}" if (t1 or t2) else ""
-                values = (piece.label, piece.nps, piece.cut_length_text(doc.units_coords), end_txt)
+                tail_vals = (piece.cut_length_text(doc.units_coords), end_txt)
             else:
-                values = (piece.label, piece.nps, piece.cut_length_text(doc.units_coords))
-            for cx, value in zip(cut_cols, values):
+                tail_vals = (piece.cut_length_text(doc.units_coords),)
+            for li, txt in enumerate(cut_lines):
+                pdf.text(col_item, cursor + 2.6 + li * line_step, txt)
+            for li, txt in enumerate(nps_lines):
+                pdf.text(col_cut_nps, cursor + 2.6 + li * line_step, txt)
+            for cx, value in zip(tail_cols, tail_vals):
                 pdf.text(cx, cursor + 2.6, value)
-            cursor += 3.0
+            cursor += row_h
 
     # Weld summary at panel bottom.
     counts: dict[str, int] = {}
@@ -3808,19 +3899,47 @@ def _draw_cut_appendix(canvas: _Canvas, cuts: list[tuple[CutPiece, int]], doc: P
     top, row_h = border + 23.0, 4.0
     capacity = _cut_appendix_capacity(page_h, border)
     x = border + 6.0
+    has_end_tags = any(
+        (p.end1_info and p.end1_info.end_tag) or (p.end2_info and p.end2_info.end_tag)
+        for p, _ in cuts
+    )
+    pdf.set_font("Helvetica", size=7)
+    max_cut_w = max(
+        [pdf.get_string_width("CUT")]
+        + [pdf.get_string_width(str(p.label)) for p, _ in cuts]
+    )
+    col1_w = max(40.0, min(95.0, max_cut_w + 6.0))
+    col2_w = 25.0
+    col3_w = 50.0
     for i in range(0, len(cuts), capacity):
         _appendix_header(canvas, "CUT LIST CONTINUATION", doc, options, page_w, page_h, border)
         pdf.set_font("Helvetica", style="B", size=7)
-        columns = (0, 40, 65, 115) if grouped_cuts else (0, 40, 65)
-        for dx, label in zip(columns, ("CUT", "NPS", "LENGTH", "QTY")):
+        if grouped_cuts:
+            columns = (0.0, col1_w, col1_w + col2_w, col1_w + col2_w + col3_w)
+            headings = ("CUT", "NPS", "LENGTH", "QTY")
+        elif has_end_tags:
+            columns = (0.0, col1_w, col1_w + col2_w, col1_w + col2_w + col3_w)
+            headings = ("CUT", "NPS", "LENGTH", "ENDS")
+        else:
+            columns = (0.0, col1_w, col1_w + col2_w)
+            headings = ("CUT", "NPS", "LENGTH")
+        for dx, label in zip(columns, headings):
             pdf.text(x + dx, top - 2.0, label)
         pdf.set_line_width(0.25)
         pdf.line(x, top, page_w - x, top)
         pdf.set_font("Helvetica", size=7)
         for n, (piece, qty) in enumerate(cuts[i:i + capacity], start=1):
             y = top + n * row_h
-            for dx, text in zip(columns, (str(piece.label), piece.nps,
-                                 piece.cut_length_text(doc.units_coords), str(qty))):
+            if grouped_cuts:
+                vals = (str(piece.label), piece.nps, piece.cut_length_text(doc.units_coords), str(qty))
+            elif has_end_tags:
+                t1 = piece.end1_info.end_tag if piece.end1_info else ""
+                t2 = piece.end2_info.end_tag if piece.end2_info else ""
+                end_txt = f"{t1 or '-'}/{t2 or '-'}" if (t1 or t2) else ""
+                vals = (str(piece.label), piece.nps, piece.cut_length_text(doc.units_coords), end_txt)
+            else:
+                vals = (str(piece.label), piece.nps, piece.cut_length_text(doc.units_coords))
+            for dx, text in zip(columns, vals):
                 pdf.text(x + dx, y, text)
 
 

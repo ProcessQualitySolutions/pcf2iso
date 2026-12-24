@@ -268,3 +268,65 @@ def test_benchmark_grid_and_hidden_weld_symbols_cli(tmp_path):
         crows = list(csv.DictReader(fh))
     assert len(crows) == 2
     assert any(r["end2_tag"] == "FFW" and float(r["cut_length"]) == pytest.approx(41.875) for r in crows)
+
+
+def test_bom_and_cut_list_adjustable_first_col_and_wrapped_second_col(tmp_path, monkeypatch):
+    """Long PC / CUT identifiers widen col 1 without overlapping col 2, and col 2 wraps cleanly."""
+    import fpdf
+
+    long_pcf = """ISOGEN-FILES ISOGEN.FLS
+UNITS-BORE INCH
+UNITS-CO-ORDS INCH
+UNITS-WEIGHT LBS
+PIPELINE-REFERENCE LONG-CODE-TEST
+PIPE
+    END-POINT 0.0 0.0 0.0 3.0 BW
+    END-POINT 60.0 0.0 0.0 3.0 BW
+    ITEM-CODE JA02-27461-13'-3 5/8"
+    ITEM-DESCRIPTION PIPE, STD, CS, ERW, ASTM A53-B - JACKETED CORE VERY LONG DESCRIPTION TEXT
+    FABRICATION-ITEM
+WELD
+    END-POINT 60.0 0.0 0.0 3.0
+    END-POINT 60.0 0.0 0.0 3.0
+    SKEY WF
+    ITEM-CODE W-FFW
+FLANGE
+    END-POINT 60.0 0.0 0.0 3.0 BW
+    END-POINT 63.0 0.0 0.0 3.0 FL
+    SKEY FLWN
+    ITEM-CODE JA02-10214-LONG-FLG
+    ITEM-DESCRIPTION FLANGE WN, 150 LB, RF, ASTM A105, ASME B16.5 LONG SPEC
+    FABRICATION-ITEM
+"""
+    placed: list[tuple[float, float, str]] = []
+    orig_text = fpdf.FPDF.text
+
+    def spy_text(self, x, y, text="", *args, **kwargs):
+        placed.append((float(x), float(y), str(text)))
+        return orig_text(self, x, y, text, *args, **kwargs)
+
+    monkeypatch.setattr(fpdf.FPDF, "text", spy_text)
+
+    pdf_out = tmp_path / "long_codes.pdf"
+    res = render_pdf(
+        parse_document(long_pcf),
+        pdf_out,
+        RenderOptions(ffw_allow_in=6.0),
+    )
+    assert pdf_out.is_file()
+
+    # Check BOM header x-positions: DESCRIPTION must start well past the long PC label
+    pc_hdr = next(x for x, _y, t in placed if t == "PC")
+    desc_hdr = next(x for x, _y, t in placed if t == "DESCRIPTION")
+    assert desc_hdr - pc_hdr > 18.0
+
+    # Check that long BOM description wrapped onto multiple lines at desc_hdr
+    desc_lines = [t for x, _y, t in placed if abs(x - desc_hdr) < 0.2 and t != "DESCRIPTION"]
+    assert len(desc_lines) >= 3  # both items wrapped onto >= 2 lines total
+
+    # Check CUT LIST header x-positions: NPS must start well past the long CUT label
+    cut_hdr = next(x for x, _y, t in placed if t == "CUT")
+    cut_hdr_y = next(y for x, y, t in placed if t == "CUT")
+    cut_nps_hdr = next(x for x, y, t in placed if t == "NPS" and abs(y - cut_hdr_y) < 0.5)
+    assert cut_nps_hdr - cut_hdr > 18.0
+    assert res.cut_pieces[0].cut_length == pytest.approx(66.0)
