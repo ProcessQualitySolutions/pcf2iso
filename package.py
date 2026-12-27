@@ -26,8 +26,8 @@ EXCLUDE_RELPATHS = {
     "_render_review_patch_skill.md",
 }
 EXCLUDE_DIRS = {
-    ".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache",
-    ".idea", ".vscode", "dist", "build", "node_modules", ".claude",
+    ".git", ".github", ".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache",
+    ".idea", ".vscode", "dist", "build", "docs", "node_modules", ".claude",
     "tmp_references", "_render_review",
 }
 EXCLUDE_SUFFIXES = {".pyc", ".pyo", ".pdf", ".skill"}
