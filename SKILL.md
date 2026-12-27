@@ -478,16 +478,35 @@ Starting points:
   (alongside `--project` / `--job`). `--date` formats as `MM/DD/YY`; passing
   `--rev-row` replaces the default single revision row.
 
-## Benchmark / training visual simulation flags (DO NOT USE IN PRODUCTION)
+## Synthetic training / benchmark simulation flags (`--sim-*`, DO NOT USE IN PRODUCTION)
 
-> **Production agents must NOT pass these flags on real fabrication or shop
-> drawings.** They intentionally degrade or strip standard isometric drafting
-> cues solely to create harder training and benchmarking data.
+> **Hard rule for agents: NEVER pass `--sim-*` flags on production shop or
+> fabrication drawings.** They exist solely for users explicitly building
+> synthetic ML training or benchmark datasets. They intentionally inject
+> non-PCF visual degradations, distractors, or viewport perturbations on top of
+> the drawing without altering the PCF-standard compliance of the core parser,
+> weld engine, or default classic renderer.
 
-- `--show-iso-grid`: draw a faint isometric grid behind the piping (lighter
-  than dimension markups) to simulate grid-paper / hand-drawn sketches.
-- `--hide-weld-symbols`: omit drawn weld marks from the PDF while still
+All simulation flags live under the `--sim-*` namespace (legacy aliases such as
+`--show-iso-grid`, `--hide-weld-symbols`, `--blank-bom`, `--add-*`, and
+`--spool-*` remain accepted for backwards compatibility):
+
+- `--sim-blank-bom`: render an empty/blank BOM table (web-redliner simulation).
+- `--sim-flow-arrows`: add synthetic inline flow-direction arrows on straight
+  pipe runs when the PCF has no native `FLOW-ARROW` or `FLOW` attribute.
+- `--sim-continuations`: add synthetic dashed continuation stubs, phantom
+  elbows, and break squiggles at open ends.
+- `--sim-pipe-supports`: add synthetic non-weld pipe-support (`SS`/`GS`/`AS`/`HGR`)
+  symbols along straight runs.
+- `--sim-insulation`: add synthetic parallel dashed insulation envelopes.
+- `--sim-clutter`, `--sim-distractors`, `--sim-redlines`: add synthetic CAD
+  annotations, 2D details/stamps, or engineering RFI redlines.
+- `--sim-iso-grid`: draw a faint isometric grid behind the piping to simulate
+  grid-paper / hand-drawn sketches.
+- `--sim-hide-weld-symbols`: omit drawn weld marks from the PDF while still
   recording every weld's exact coordinates in `_welds.csv` for ground truth.
+- `--sim-spool-scale`, `--sim-spool-offset-x`, `--sim-spool-offset-y`: scale or
+  shift the spool within the drawing viewport for scale/position augmentation.
 
 ## Not to scale by default
 

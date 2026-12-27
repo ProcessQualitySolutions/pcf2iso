@@ -4,7 +4,7 @@ Flat public API; scripts and agents should import from here.
 """
 
 from .continuations import Continuation, build_continuation_map
-from .cutlist import BranchInfo, CutPiece, EndInfo, build_cutlist
+from .cutlist import BranchInfo, CutPiece, EndInfo, build_cutlist, pulled_bend_arc_length
 from .dims import (
     Dimension,
     infer_dimensions,
@@ -74,7 +74,7 @@ from .render import (
     WeldPosition,
     render_pdf,
 )
-from .skeys import classify, connection_from_skey, joint_from_skey, valve_subtype
+from .skeys import classify, connection_from_skey, is_pulled_bend, joint_from_skey, valve_subtype
 from .tracking import (
     DEFAULT_RECONCILE_TOLERANCE,
     MAP_ITEM_ID_COLUMN,
@@ -137,12 +137,13 @@ __all__ = [
     "format_feet_inches",
     "format_nps", "infer_dimensions", "init_project", "is_archive",
     "is_sheet_pcf",
+    "is_pulled_bend",
     "jacket_olet_dimensions", "jacket_sections",
     "joint_from_skey",
     "load", "load_config", "load_jacket_document", "load_sidecar", "log_to_wiki",
     "match_map_items", "merge_documents", "merge_with_sidecar",
     "model_tolerance", "open_ends", "options_are_trivial",
-    "parse_document", "parse_point",
+    "parse_document", "parse_point", "pulled_bend_arc_length",
     "recommend_option", "reconcile_welds", "render_pdf", "resolve_src_dir",
     "sanitize_sheet_value", "save",
     "save_config", "sheet_parent_stem", "sidecar_path",

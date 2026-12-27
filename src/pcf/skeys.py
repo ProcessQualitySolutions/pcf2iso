@@ -33,17 +33,39 @@ def joint_from_skey(skey: str | None) -> str | None:
 
 
 def connection_from_skey(skey: str | None) -> str | None:
-    """End-connection code (BW/SW/SC/FL/PL/CP) implied by a SKEY."""
+    """End-connection code (BW/SW/SC/FL/PL/CP/PF/CL/GL/FA) implied by a SKEY."""
     if not skey or len(skey) < 2:
         return None
-    suffix = skey[-2:].upper()
-    if suffix in ("BW", "SW", "SC", "FL", "PL", "CP"):
+    key = skey.strip().upper()
+    suffix = key[-2:]
+    if suffix in ("BW", "SW", "SC", "FL", "PL", "CP", "PF", "CL", "GL", "FA"):
         return suffix
     if suffix == "WN":
         return "BW"
     if suffix == "SO":
-        return "FL"
+        # Slip-on flanges (FLSO, FOSO, JFSO) imply a flanged mating face;
+        # set-on / stub-in tees (TESO, TSSO, TTSO, TOSO, TYSO) are welded.
+        if len(key) >= 4 and key[:2] in ("FL", "FO", "JF"):
+            return "FL"
+        return None
     return None
+
+
+_PULLED_BEND_SKEYS = {"PB", "PB+D"}
+
+
+def is_pulled_bend(component_type: str, skey: str | None) -> bool:
+    """True for a PCF pulled/pipe bend (BEND with SKEY PB or PB+D).
+
+    Per PCF Reference Guide V15 §20 (Pulled Bends), a pulled bend is formed
+    from pipe: it has no welds, does not appear as a separate fitting in the
+    BOM, and its arc length is added to pipe length. Welded/fitting bends
+    (PBBW, BE**, MI**, L@**) and ELBOW records are NOT pulled bends.
+    """
+    return (
+        component_type.strip().upper().replace("_", "-") == "BEND"
+        and (skey or "").strip().upper() in _PULLED_BEND_SKEYS
+    )
 
 
 # Component type -> short display class used by the renderer and reports.
@@ -70,7 +92,9 @@ def classify(component_type: str) -> str:
         return "FLANGE"
     if t.startswith("REDUCER"):
         return "REDUCER"
-    if t in ("GASKET", "SAFETY-DISC") or t.startswith("MISC-HYGIENIC"):
+    if t == "SAFETY-DISC":
+        return "SAFETY_DISC"
+    if t == "GASKET" or t.startswith("MISC-HYGIENIC"):
         return "GASKET"
     if t == "WELD":
         return "WELD"

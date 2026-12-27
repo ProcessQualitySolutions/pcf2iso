@@ -61,15 +61,15 @@ from pathlib import Path
 
 from . import geometry
 from .continuations import Continuation
-from .cutlist import CutPiece, build_cutlist
-from .dims import (DEFAULT_OFFSET_MM, Dimension, flange_face,
+from .cutlist import CutPiece, build_cutlist, pulled_bend_arc_length
+from .dims import (DEFAULT_OFFSET_MM, Dimension, _welded_end_index, flange_face,
                    infer_dimensions, load_sidecar, merge_with_sidecar)
 from .flow import FlowArrow, derive_flow_arrows
 from .jacket import (draw_jacket_underlay, jacket_olet_dimensions,
                      load_jacket_document)
 from .model import Component, PcfDocument, Point
 from .skeys import (classify, filter_symbol, is_annotation_symbol, is_blind_flange,
-                    is_instrument_valve, is_slip_on_flange, is_weld_coupling,
+                    is_instrument_valve, is_pulled_bend, is_slip_on_flange, is_weld_coupling,
                     looks_like_flange, valve_operator, valve_subtype)
 from .themes import (BOM_SIDES, INK_COLORS, SHEET_THEMES, WELD_MARK_STYLES,
                      apply_spool_viewport, draw_cad_clutter, draw_cad_redlines,
@@ -1335,6 +1335,7 @@ def render_pdf(
 
     # ---- symbol pass -----------------------------------------------------
     flange_face_pts, planes, flanged_ports = _assembly_planes(doc, projector)
+    cap_orientations = _cap_orientations(doc)
     olet_header_pts = _olet_header_points(doc)
     olet_branch_conn = _olet_branch_connected(doc)
     flange_bar_mm = max(1.0, options.flange_bar_mm)
@@ -1351,7 +1352,7 @@ def render_pdf(
                                      flange_face_pts, flange_bar_mm,
                                      olet_header_pts, olet_branch_conn,
                                      reducer_runs, planes, flanged_ports,
-                                     mat_desc)
+                                     mat_desc, cap_orientations)
         except Exception as exc:  # defensive: a bad record must not kill the sheet
             warnings.append(f"component {idx} ({comp.type}): not drawn ({exc})")
             anchor = None
@@ -2098,7 +2099,7 @@ def _assembly_planes(doc: PcfDocument, proj: Projector) -> tuple[
     members = {}
     for i, comp in enumerate(comps):
         if (id(comp) not in faces and not _is_valve_symbol(comp)
-                and classify(comp.type) != "GASKET"):
+                and classify(comp.type) not in ("GASKET", "SAFETY_DISC")):
             continue
         ends = comp.end_points
         if not 1 <= len(ends) <= 2:
@@ -2155,6 +2156,25 @@ def _assembly_planes(doc: PcfDocument, proj: Projector) -> tuple[
     return faces, planes, flanged_ports
 
 
+def _cap_orientations(doc: PcfDocument) -> dict[int, tuple[Vec3, Vec3]]:
+    """Map id(cap) -> (welded_end_xyz, closed_end_xyz) using connectivity."""
+    comps = doc.real_components()
+    tol = geometry.model_tolerance(doc)
+    caps = [(idx, comp) for idx, comp in enumerate(comps)
+            if classify(comp.type) == "CAP" and len(comp.end_points) >= 2]
+    if not caps:
+        return {}
+    graph = geometry.ConnectivityGraph(comps, tol)
+    out: dict[int, tuple[Vec3, Vec3]] = {}
+    for idx, comp in caps:
+        eps = comp.end_points[:2]
+        welded = _welded_end_index(eps, comps, graph, idx, tol)
+        if welded is None:
+            welded = 0
+        out[id(comp)] = (eps[welded].xyz, eps[1 - welded].xyz)
+    return out
+
+
 def _draw_component(canvas: _Canvas, proj: Projector, comp: Component,
                     doc: PcfDocument,
                     flange_face_pts: dict[int, Vec3] | None = None,
@@ -2165,6 +2185,7 @@ def _draw_component(canvas: _Canvas, proj: Projector, comp: Component,
                     planes: dict[int, Vec2] | None = None,
                     flanged_ports: set[tuple[int, int]] | None = None,
                     material_description: str | None = None,
+                    cap_orientations: dict[int, tuple[Vec3, Vec3]] | None = None,
                     ) -> Vec2 | None:
     desc = comp.description or material_description
     across = (planes or {}).get(id(comp))
@@ -2260,6 +2281,15 @@ def _draw_component(canvas: _Canvas, proj: Projector, comp: Component,
                 canvas.line(_v2_mid(eps[0], eps[1]), b1s[0], width=0.55)
             return _v2_mid(eps[0], eps[1])
 
+    elif cls == "SAFETY_DISC":
+        if len(eps) >= 2:
+            mid = cps[0] if cps else _v2_mid(eps[0], eps[1])
+            _draw_safety_disc(canvas, proj, eps[0], eps[1], mid, across)
+            return mid
+        if cos:
+            canvas.circle(cos[0], 1.6, width=0.4)
+            return cos[0]
+
     elif cls == "GASKET":
         if len(eps) >= 2:
             mid = _v2_mid(eps[0], eps[1])
@@ -2270,6 +2300,23 @@ def _draw_component(canvas: _Canvas, proj: Projector, comp: Component,
 
     elif cls == "CAP":
         if eps:
+            orient = (cap_orientations or {}).get(id(comp))
+            if orient is not None:
+                welded_2d = proj.page(orient[0])
+                closed_2d = proj.page(orient[1])
+                span = _v2_len(_v2_sub(closed_2d, welded_2d))
+                outward = _v2_norm(_v2_sub(closed_2d, welded_2d))
+                if outward == (0.0, 0.0):
+                    outward = (1.0, 0.0)
+                axis_into_pipe = _v2_scale(outward, -1.0)
+                dome_depth = 1.5 * 0.9
+                if span > dome_depth:
+                    dome_base = _v2_sub(closed_2d, _v2_scale(outward, dome_depth))
+                    canvas.line(welded_2d, dome_base, width=0.55)
+                else:
+                    dome_base = welded_2d
+                _draw_cap(canvas, dome_base, axis_into_pipe)
+                return closed_2d
             end = eps[0]
             axis = _v2_norm(_v2_sub(eps[0], eps[1])) if len(eps) > 1 else (1.0, 0.0)
             _draw_cap(canvas, end, axis)
@@ -2341,13 +2388,6 @@ def _draw_component(canvas: _Canvas, proj: Projector, comp: Component,
         # record knows only which pipeline carries on -- which is a different
         # thing as soon as a sheet holds more than one spool. (Unreachable
         # from render_pdf, whose component list is real_components().)
-        return None
-
-    elif cls == "MESSAGE":
-        if cos:
-            message = comp.get("TEXT") or comp.get("MESSAGE") or ""
-            if message:
-                canvas.text(cos[0], message, size=5.5)
         return None
 
     elif cls == "WELD":
@@ -2690,6 +2730,36 @@ def _step_across(chord: Vec2, axis: Vec2, across: Vec2) -> float | None:
     if abs(det) < 1e-6:
         return None
     return (axis[0] * chord[1] - axis[1] * chord[0]) / det
+
+
+def _draw_safety_disc(
+    canvas: _Canvas,
+    proj: Projector,
+    e0: Vec2,
+    e1: Vec2,
+    mid: Vec2,
+    across: Vec2 | None = None,
+) -> None:
+    """Rupture / safety disc (SKEY RD): holder bars with central burst diaphragm."""
+    run = _v2_norm(_v2_sub(e1, e0))
+    if run == (0.0, 0.0):
+        run = (1.0, 0.0)
+    cross = across or _iso_cross_dir(proj, run)
+    span = _v2_len(_v2_sub(e1, e0))
+    gap = min(1.0, span * 0.35) if span > 0.4 else 0.7
+    left = _v2_sub(mid, _v2_scale(run, gap))
+    right = _v2_add(mid, _v2_scale(run, gap))
+    if span > gap * 2.0 + 0.1:
+        canvas.line(e0, left, width=0.55)
+        canvas.line(right, e1, width=0.55)
+    half = _v2_scale(cross, 2.3)
+    # Two parallel disc-holder bars flanking the rupture diaphragm
+    canvas.line(_v2_sub(left, half), _v2_add(left, half), width=0.55)
+    canvas.line(_v2_sub(right, half), _v2_add(right, half), width=0.55)
+    # Crossed rupture-disc diaphragm symbol between the holder bars
+    diag_half = _v2_scale(cross, 1.5)
+    canvas.line(_v2_sub(left, diag_half), _v2_add(right, diag_half), width=0.4)
+    canvas.line(_v2_add(left, diag_half), _v2_sub(right, diag_half), width=0.4)
 
 
 def _draw_cap(canvas: _Canvas, end: Vec2, axis_into_pipe: Vec2) -> None:
@@ -3541,7 +3611,10 @@ def _draw_arrowhead(canvas: _Canvas, tip: Vec2, direction: Vec2) -> None:
 
 def _bom_class(comp: Component) -> str:
     """Material class for accounting: the record type, except that a flange
-    shipped as a COUPLING/OTHER record is counted as the flange it is."""
+    shipped as a COUPLING/OTHER record is counted as the flange it is, and a
+    pulled bend (BEND with SKEY PB / PB+D) is counted as PIPE length."""
+    if is_pulled_bend(comp.type, comp.skey):
+        return "PIPE"
     if looks_like_flange(comp.type, comp.description, comp.skey):
         return "FLANGE"
     return classify(comp.type)
@@ -3591,34 +3664,43 @@ def _build_bom(doc: PcfDocument, comps: list[tuple[Component, str]]) -> dict:
         # Resolved the same way the row's own description is, below: plenty of
         # exports name the part only in the MATERIALS table.
         item_code = _resolved_item_code(comp, mat_item_codes)
+        if not item_code:
+            continue  # PCF V15 §9: components without ITEM-CODE / MATERIAL-IDENTIFIER are excluded from MTO
         mat_id = comp.get("MATERIAL-IDENTIFIER")
         desc = (
             comp.description
-            or materials.get(item_code or "", "")
+            or materials.get(item_code, "")
             or materials.get(mat_id or "", "")
         )
         if is_annotation_symbol(comp.type, desc, comp.skey):
             continue  # a slope arrow is a drawing mark, not material
         key = _bom_key(comp, mat_item_codes)
         row = rows.get(key)
+        pulled = is_pulled_bend(comp.type, comp.skey)
         if row is None:
             bore = comp.bore
             nps = format_nps(bore_to_nps(bore, doc.units_bore)) if bore else ""
             description = desc or comp.type
             row = rows[key] = {
-                "order": order, "item": item_code or "?",
+                "order": order, "item": item_code,
                 "description": description, "nps": nps, "class": cls,
                 "qty": 0, "length_in": 0.0, "weight": 0.0,
                 "_callout_ids": set(), "_ucis": set(),
             }
             order += 1
-        row["qty"] += 1
-        row["_callout_ids"].add(idx)
+        if not pulled or row["qty"] == 0:
+            row["qty"] += 1
+        if not pulled:
+            row["_callout_ids"].add(idx)
         if comp.uci:
             row["_ucis"].add(comp.uci)
         if comp.weight:
             row["weight"] += comp.weight
-        if cls == "PIPE":
+        if pulled:
+            row["length_in"] += pulled_bend_arc_length(
+                comp, doc.units_coords, doc.units_bore
+            ) * inch_factor
+        elif cls == "PIPE":
             eps = comp.end_points
             if len(eps) >= 2:
                 row["length_in"] += eps[0].distance_to(eps[1]) * inch_factor
@@ -3793,7 +3875,7 @@ def _draw_callouts(canvas: _Canvas, proj: Projector, comps, anchors, bom_rows,
     # -- pass 2: material item-number callouts ------------------------------
     done: set[tuple] = set()
     for idx, (comp, _ref) in enumerate(comps):
-        if idx not in anchors or classify(comp.type) == "PIPE":
+        if idx not in anchors or classify(comp.type) == "PIPE" or is_pulled_bend(comp.type, comp.skey):
             continue
         key = _bom_key(comp, mat_item_codes)
         row = bom_rows.get(key)

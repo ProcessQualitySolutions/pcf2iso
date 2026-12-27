@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 
 from . import geometry
 from .model import Component, PcfDocument
-from .skeys import WELD_JOINT_TYPES, classify, is_weld_coupling, joint_from_skey
+from .skeys import WELD_JOINT_TYPES, classify, is_pulled_bend, is_weld_coupling, joint_from_skey
 from .units import coord_to_inch_factor
 
 # A coupling this short (in inches) whose description mentions "weld" is a
@@ -336,6 +336,8 @@ def derive_welds(
         for idx, comp in enumerate(comps):
             if classify(comp.type) not in _WELDABLE_CLASSES:
                 continue
+            if is_pulled_bend(comp.type, comp.skey):
+                continue
             for pt in comp.end_points:
                 if pt.connection_type in _NON_WELD_CONNECTIONS:
                     continue
@@ -344,6 +346,8 @@ def derive_welds(
                         continue
                     other = comps[other_idx]
                     if classify(other.type) not in _WELDABLE_CLASSES:
+                        continue
+                    if is_pulled_bend(other.type, other.skey):
                         continue
                     for opt in other.end_points:
                         if opt.connection_type in _NON_WELD_CONNECTIONS:

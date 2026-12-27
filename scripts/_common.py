@@ -127,7 +127,7 @@ def _drawing_scale(value: str) -> float:
 
 def add_render_style_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--line-weight-scale", type=_line_weight_scale, metavar="FACTOR",
-                        help="drawing stroke multiplier, 0.50–1.35 (default 1.0)")
+                        help="drawing stroke multiplier, 0.50–1.25 (default 1.0)")
     parser.add_argument("--dimension-font-scale", type=_drawing_scale, metavar="FACTOR",
                         help="dimension text multiplier, 0.8–1.25 (default 1.0)")
     parser.add_argument("--group-cuts-by-length", action="store_true", default=None,
@@ -147,30 +147,81 @@ def add_render_style_flags(parser: argparse.ArgumentParser) -> None:
                         help="weld symbol style: default, small_dot, tick, square, or x_mark")
     parser.add_argument("--hide-cut-table", action="store_true", default=None,
                         help="omit the cut list table from the BOM panel")
-    parser.add_argument("--add-clutter", action="store_true", default=None,
-                        help="add synthetic pipe-support, continuation, and revision callout annotations")
-    parser.add_argument("--add-pipe-supports", action="store_true", default=None,
-                        help="add non-weld pipe-support (SS/GS/AS/HGR) symbols along straight pipe runs")
-    parser.add_argument("--add-flow-arrows", action="store_true", default=None,
-                        help="add solid-black inline flow-direction arrows on straight pipe runs")
-    parser.add_argument("--add-continuations", action="store_true", default=None,
-                        help="add dashed continuation stubs, phantom elbows, and break squiggles at open ends")
-    parser.add_argument("--add-insulation", action="store_true", default=None,
-                        help="add parallel dashed insulation envelope lines straddling pipe runs")
     parser.add_argument("--heavy-dim-arrows", action="store_true", default=None,
                         help="use solid filled dimension arrowheads and add offset stacked dimension chains")
-    parser.add_argument("--blank-bom", action="store_true", default=None,
-                        help="render an empty/blank BOM table (simplified web-redliner style)")
-    parser.add_argument("--add-distractors", action="store_true", default=None,
-                        help="add non-weld 2D structural detail, inline legend, highlighter, and IFC stamp")
-    parser.add_argument("--add-redlines", action="store_true", default=None,
-                        help="add synthetic engineering RFI redline callouts")
-    parser.add_argument("--spool-scale", type=float, metavar="FACTOR",
-                        help="scale piping spool within the drawing viewport, 0.50-1.05 (default 1.0)")
-    parser.add_argument("--spool-offset-x", type=float, metavar="FRAC",
-                        help="horizontal viewport shift fraction, -0.25..0.25 (default 0.0)")
-    parser.add_argument("--spool-offset-y", type=float, metavar="FRAC",
-                        help="vertical viewport shift fraction, -0.25..0.25 (default 0.0)")
+
+    # Dedicated simulation/degradation namespace. Legacy aliases remain accepted
+    # (suppressed from --help) so existing benchmark/training scripts never break.
+    sim = parser.add_argument_group(
+        "Synthetic training / benchmark simulation (DO NOT use on production shop drawings)",
+        "Intentionally adds non-PCF visual degradations, synthetic distractors, or "
+        "viewport perturbations for ML training/benchmark datasets only. "
+        "Production agents must NOT pass --sim-* flags.",
+    )
+    sim.add_argument("--sim-blank-bom", dest="blank_bom", action="store_true", default=None,
+                     help="render an empty/blank BOM table (web-redliner simulation)")
+    sim.add_argument("--blank-bom", dest="blank_bom", action="store_true", default=None,
+                     help=argparse.SUPPRESS)
+
+    sim.add_argument("--sim-flow-arrows", dest="add_flow_arrows", action="store_true", default=None,
+                     help="add synthetic inline flow-direction arrows on straight pipes when no native PCF flow exists")
+    sim.add_argument("--add-flow-arrows", dest="add_flow_arrows", action="store_true", default=None,
+                     help=argparse.SUPPRESS)
+
+    sim.add_argument("--sim-continuations", dest="add_continuations", action="store_true", default=None,
+                     help="add synthetic dashed continuation stubs, phantom elbows, and break squiggles at open ends")
+    sim.add_argument("--add-continuations", dest="add_continuations", action="store_true", default=None,
+                     help=argparse.SUPPRESS)
+
+    sim.add_argument("--sim-pipe-supports", dest="add_pipe_supports", action="store_true", default=None,
+                     help="add synthetic non-weld pipe-support (SS/GS/AS/HGR) symbols along straight runs")
+    sim.add_argument("--add-pipe-supports", dest="add_pipe_supports", action="store_true", default=None,
+                     help=argparse.SUPPRESS)
+
+    sim.add_argument("--sim-insulation", dest="add_insulation", action="store_true", default=None,
+                     help="add synthetic parallel dashed insulation envelope lines straddling pipe runs")
+    sim.add_argument("--add-insulation", dest="add_insulation", action="store_true", default=None,
+                     help=argparse.SUPPRESS)
+
+    sim.add_argument("--sim-clutter", dest="add_clutter", action="store_true", default=None,
+                     help="add synthetic pipe-support, continuation, and revision callout annotations")
+    sim.add_argument("--add-clutter", dest="add_clutter", action="store_true", default=None,
+                     help=argparse.SUPPRESS)
+
+    sim.add_argument("--sim-distractors", dest="add_distractors", action="store_true", default=None,
+                     help="add synthetic 2D structural detail, inline legend, highlighter, and IFC stamp distractors")
+    sim.add_argument("--add-distractors", dest="add_distractors", action="store_true", default=None,
+                     help=argparse.SUPPRESS)
+
+    sim.add_argument("--sim-redlines", dest="add_redlines", action="store_true", default=None,
+                     help="add synthetic engineering RFI redline callouts")
+    sim.add_argument("--add-redlines", dest="add_redlines", action="store_true", default=None,
+                     help=argparse.SUPPRESS)
+
+    sim.add_argument("--sim-iso-grid", dest="show_iso_grid", action="store_true", default=None,
+                     help="draw faint isometric grid lines behind piping to simulate grid paper")
+    sim.add_argument("--show-iso-grid", dest="show_iso_grid", action="store_true", default=None,
+                     help=argparse.SUPPRESS)
+
+    sim.add_argument("--sim-hide-weld-symbols", dest="hide_weld_symbols", action="store_true", default=None,
+                     help="omit drawn weld marks on the PDF while still recording _welds.csv coordinates")
+    sim.add_argument("--hide-weld-symbols", dest="hide_weld_symbols", action="store_true", default=None,
+                     help=argparse.SUPPRESS)
+
+    sim.add_argument("--sim-spool-scale", dest="spool_scale", type=float, metavar="FACTOR",
+                     help="scale piping spool within the drawing viewport, 0.50-1.05 (default 1.0)")
+    sim.add_argument("--spool-scale", dest="spool_scale", type=float, metavar="FACTOR",
+                     help=argparse.SUPPRESS)
+
+    sim.add_argument("--sim-spool-offset-x", dest="spool_offset_x", type=float, metavar="FRAC",
+                     help="horizontal viewport shift fraction, -0.25..0.25 (default 0.0)")
+    sim.add_argument("--spool-offset-x", dest="spool_offset_x", type=float, metavar="FRAC",
+                     help=argparse.SUPPRESS)
+
+    sim.add_argument("--sim-spool-offset-y", dest="spool_offset_y", type=float, metavar="FRAC",
+                     help="vertical viewport shift fraction, -0.25..0.25 (default 0.0)")
+    sim.add_argument("--spool-offset-y", dest="spool_offset_y", type=float, metavar="FRAC",
+                     help=argparse.SUPPRESS)
 
 
 def render_style_overrides(args: argparse.Namespace) -> dict:
@@ -180,6 +231,7 @@ def render_style_overrides(args: argparse.Namespace) -> dict:
             "add_pipe_supports", "add_flow_arrows", "add_continuations",
             "add_insulation", "heavy_dim_arrows", "blank_bom",
             "add_distractors", "add_redlines",
+            "show_iso_grid", "hide_weld_symbols",
             "spool_scale", "spool_offset_x", "spool_offset_y")
     out = {key: getattr(args, key) for key in keys if getattr(args, key, None) is not None}
     if getattr(args, "hide_cut_table", None):

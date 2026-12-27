@@ -206,13 +206,6 @@ def main(argv=None) -> int:
                         help="jacket PCF (pipeline 0 only) overlaid as a shaded band with "
                              "tapered caps, filled olet wedges, trailing jacket BOM rows, "
                              "and olet centre-to-centre dimensions")
-    parser.add_argument("--show-iso-grid", action="store_true",
-                        help="[BENCHMARK/TRAINING ONLY -- do not use on production shop drawings] "
-                             "draw faint isometric grid lines behind piping to simulate grid paper")
-    parser.add_argument("--hide-weld-symbols", action="store_true",
-                        help="[BENCHMARK/TRAINING ONLY -- do not use on production shop drawings] "
-                             "omit drawn weld symbols on the PDF to simulate un-dotted/hand-drawn "
-                             "sheets (_welds.csv coordinates are still captured)")
     parser.add_argument("--balloon-spread", type=float, metavar="FACTOR",
                         help="absolute balloon spacing factor (1.0 default, 0.4-3.0)")
     parser.add_argument("--spread-welds", action="count", default=0,
@@ -264,8 +257,6 @@ def main(argv=None) -> int:
         "ffw_allow_in": args.ffw_allow,
         "sw_pullback_in": args.sw_pullback,
         "jacket_path": args.jacket,
-        "show_iso_grid": True if args.show_iso_grid else None,
-        "hide_weld_symbols": True if args.hide_weld_symbols else None,
         "spool_key": args.spool_key.strip().upper() if args.spool_key else None,
         "balloon_spread": balloon_spread,
         "not_to_scale": (False if args.to_scale

@@ -20,13 +20,86 @@ bore, direction) so a fitter can lay out the piece without the drawing.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 from . import geometry
 from .model import Component, PcfDocument, Point
-from .skeys import classify, joint_from_skey
+from .skeys import classify, is_pulled_bend, joint_from_skey
 from .units import bore_to_nps, coord_to_inch_factor, format_feet_inches, format_nps
 from .welds import _is_gap_coupling, _weld_category
+
+
+def pulled_bend_arc_length(
+    comp: Component,
+    units_coords: str,
+    units_bore: str,
+) -> float:
+    """Arc length of a pulled BEND in native coordinate units (PCF V15 §20).
+
+    Precedence:
+    1. Explicit ``CUT-PIECE-LENGTH`` override on the bend.
+    2. ``BEND-RADIUS`` (either ``<N>D`` bore multiplier or native length) * angle.
+    3. Tangent-intersection geometry ``(L / tan(theta / 2)) * theta`` from
+       ``END-POINT``s and ``CENTRE-POINT``.
+    4. Chord fallback ``|EP1 - EP2|``.
+    """
+    override = comp.get("CUT-PIECE-LENGTH")
+    if override is not None:
+        try:
+            return float(override.split()[0])
+        except (ValueError, IndexError):
+            pass
+
+    eps = comp.end_points
+    cps = comp.centre_points
+
+    theta: float | None = None
+    if comp.angle_degrees is not None and 0.0 < comp.angle_degrees <= 360.0:
+        theta = math.radians(comp.angle_degrees)
+    elif len(eps) >= 2 and cps:
+        v1 = geometry.normalize(geometry.sub(cps[0].xyz, eps[0].xyz))
+        v2 = geometry.normalize(geometry.sub(eps[1].xyz, cps[0].xyz))
+        if geometry.length(v1) > 1e-6 and geometry.length(v2) > 1e-6:
+            cos_a = max(-1.0, min(1.0, geometry.dot(v1, v2)))
+            ang = math.acos(cos_a)
+            if ang > 1e-4:
+                theta = ang
+    if theta is None:
+        theta = math.pi / 2.0
+
+    radius: float | None = None
+    raw_rad = (comp.get("BEND-RADIUS") or "").strip().upper()
+    if raw_rad:
+        tok = raw_rad.split()[0]
+        if tok.endswith("D"):
+            try:
+                mult = float(tok[:-1])
+                bore = comp.bore
+                if bore is not None and mult > 0:
+                    nps_in = bore_to_nps(bore, units_bore)
+                    radius = mult * (nps_in / coord_to_inch_factor(units_coords))
+            except ValueError:
+                pass
+        else:
+            try:
+                val = float(tok)
+                if val > 0:
+                    radius = val
+            except ValueError:
+                pass
+
+    if radius is None and len(eps) >= 2 and cps:
+        leg = 0.5 * (eps[0].distance_to(cps[0]) + eps[1].distance_to(cps[0]))
+        half_tan = math.tan(theta / 2.0)
+        if leg > 1e-6 and half_tan > 1e-6:
+            radius = leg / half_tan
+
+    if radius is not None and radius > 0:
+        return radius * theta
+    if len(eps) >= 2:
+        return eps[0].distance_to(eps[1])
+    return 0.0
 
 
 @dataclass
@@ -235,6 +308,7 @@ def build_cutlist(
     graph = geometry.ConnectivityGraph(comps, tolerance)
 
     pieces: list[CutPiece] = []
+    pipe_piece_by_idx: dict[int, CutPiece] = {}
     for idx, comp in enumerate(comps):
         if classify(comp.type) != "PIPE":
             continue
@@ -300,7 +374,7 @@ def build_cutlist(
         bore = end1.bore if end1.bore is not None else comp.bore
         nps = format_nps(bore_to_nps(bore, doc.units_bore)) if bore is not None else "?"
 
-        pieces.append(CutPiece(
+        piece = CutPiece(
             label="",
             item_code=comp.item_code,
             description=comp.description,
@@ -319,7 +393,52 @@ def build_cutlist(
             branches=_branches_on(comp, comps, doc.units_bore, tolerance),
             uci=comp.uci,
             comp_index=idx,
-        ))
+        )
+        pieces.append(piece)
+        pipe_piece_by_idx[idx] = piece
+
+    # Pulled bends (BEND with SKEY PB / PB+D): per PCF V15 §20, bend arc
+    # length is added to pipe length rather than listed as a separate fitting.
+    for idx, comp in enumerate(comps):
+        if not is_pulled_bend(comp.type, comp.skey):
+            continue
+        eps = comp.end_points
+        if len(eps) < 2:
+            continue
+        arc_len = pulled_bend_arc_length(comp, doc.units_coords, doc.units_bore)
+        if arc_len <= 1e-9:
+            continue
+        adj_pipes = [n for n in sorted(graph.neighbours(idx)) if n in pipe_piece_by_idx]
+        target_idx = next(
+            (n for n in adj_pipes if pipe_piece_by_idx[n].item_code == comp.item_code),
+            adj_pipes[0] if adj_pipes else None,
+        )
+        if target_idx is not None:
+            target = pipe_piece_by_idx[target_idx]
+            if target.length_source != "cut-piece-length":
+                target.cut_length += arc_len
+                if "pulled-bend" not in target.length_source:
+                    target.length_source = f"{target.length_source}+pulled-bend"
+        else:
+            bore = comp.bore
+            nps = format_nps(bore_to_nps(bore, doc.units_bore)) if bore is not None else "?"
+            pieces.append(CutPiece(
+                label="",
+                item_code=comp.item_code,
+                description=comp.description,
+                pipeline=pipeline_of[idx],
+                spool=comp.get("SPOOL-IDENTIFIER"),
+                nps=nps,
+                bore=bore,
+                end1=eps[0],
+                end2=eps[1],
+                raw_length=arc_len,
+                cut_length=arc_len,
+                length_source="pulled-bend",
+                direction=geometry.direction_name(geometry.sub(eps[1].xyz, eps[0].xyz)),
+                uci=comp.uci,
+                comp_index=idx,
+            ))
 
     _assign_labels(pieces)
     return pieces
