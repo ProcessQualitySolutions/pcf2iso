@@ -392,6 +392,7 @@ def draw_themed_bom_panel(
     h: float,
     show_weld_summary: bool,
     seed_text: str,
+    blank_bom: bool = False,
 ) -> bool:
     """Render theme-authentic BOM panel. Returns True if truncated."""
     pdf = canvas.pdf
@@ -403,7 +404,7 @@ def draw_themed_bom_panel(
         s = str(r.get("item") or "")
         return (0, int(s), s) if s.isdigit() else (1, 0, s)
 
-    rows = sorted(bom_rows.values(), key=_item_key)
+    rows = [] if blank_bom else sorted(bom_rows.values(), key=_item_key)
     truncated = False
 
     if theme == "isogen":
@@ -489,6 +490,13 @@ def draw_themed_bom_panel(
                 (next_id + 1, "STUD-BOLT A193 GR B7 W/ 2H NUTS", "5/8", "8"),
                 (next_id + 2, "PIPE U-BOLT GUIDE - CARBON STEEL", nps0, "1"),
             ]
+            if not blank_bom and rng.random() < 0.40:
+                field_items = [
+                    (next_id, "GASKET - CL 300, 316SS SPW GRAPHITE", nps0, str(rng.choice([4, 6, 8]))),
+                    (next_id + 1, "STUD BOLT - A193 GR B7 W/ 2H HEX NUTS", rng.choice(["5/8", "3/4", "7/8"]), str(rng.choice([16, 24, 32]))),
+                    (next_id + 2, "PLUG VALVE - CL 300 RF FLANGED, 2-WAY", nps0, str(rng.choice([1, 2]))),
+                    (next_id + 3, "PIPE SHOE / GUIDE SUPPORT - CS A36", nps0, str(rng.choice([2, 3]))),
+                ]
             pdf.set_font("Courier", size=4.9)
             for pid, fdesc, fsz, fqty in field_items:
                 if cursor > y + h - 14.0:
@@ -565,10 +573,18 @@ def draw_themed_bom_panel(
             cursor += hdr_h
             pdf.set_font("Helvetica", size=5.0)
             nps0 = str(rows[0]["nps"]) if rows else "4"
-            for idx_f, (fqty, fnd, fdesc) in enumerate((
+            ta_field_rows = [
                 ("16", '3/4"', "STUD BOLT - CR-MO (A193 GR B7) W/ HEAVY HEX NUTS"),
                 ("2", f'{nps0}"', "GASKET - CL 150, 304 SS, SPW GRAPHITE FILLER"),
-            ), start=len(rows) + 1):
+            ]
+            if not blank_bom and rng.random() < 0.45:
+                ta_field_rows = [
+                    ("32", '3/4"', "STUD BOLT - CR-MO (A193 GR B7) W/ HEAVY HEX NUTS"),
+                    ("4", f'{nps0}"', "GASKET - CL 300, ALLOY 20, SPW PTFE/GRAPHITE"),
+                    ("2", f'{nps0}"', "PLUG VALVE - CL 300 RF FLANGED, FURNISHED BY OWNER"),
+                    ("1", f'{nps0}"', "MAGNETIC GAGE ASSEMBLY, CL 300 RF, FLANGED"),
+                ]
+            for idx_f, (fqty, fnd, fdesc) in enumerate(ta_field_rows, start=len(rows) + 1):
                 if cursor + row_h > y + h - 20.0:
                     break
                 pdf.rect(x, cursor, w, row_h)
@@ -692,8 +708,8 @@ def draw_themed_bom_panel(
         pdf.text(c4, cursor + 3.0, "QTY")
         cursor += hdr_h
 
-        blank_bom = rng.random() < 0.35
-        if blank_bom:
+        is_blank = blank_bom or (rng.random() < 0.35)
+        if is_blank:
             pdf.rect(x, cursor, w, 12.0)
             pdf.set_font("Helvetica", size=5.0)
             pdf.text(c1, cursor + 4.0, "1")
@@ -1025,11 +1041,19 @@ def draw_pipe_support_symbols(
     draw_region: tuple[float, float, float, float],
     seed_text: str,
 ) -> None:
-    """Draw 2-5 realistic NON-WELD pipe-support / hanger clamps directly on straight pipe runs."""
+    """Draw 2-5 realistic NON-WELD pipe-support symbols directly on straight pipe runs.
+
+    Covers all four real industrial support classes so specialist models learn
+    to reject every one of them:
+      - ``SS``  Sliding shoe (inverted V-triangle under pipe + tag box)
+      - ``GS``  Guided support (shoe + twin perpendicular guide bars straddling pipe + SST/GS box + [4] BOM square)
+      - ``AS``  Anchor (bold cross-ticks straddling pipe + AS box)
+      - ``HGR`` Clevis / spring hanger (clamp bar + vertical rod + ring + tag)
+    """
     pdf = canvas.pdf
     rng = _rng_for(f"{seed_text}:{theme}:supports")
     rx, ry, rw, rh = draw_region
-    candidates: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    candidates: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float]]] = []
 
     for comp, _ref in comps:
         if str(getattr(comp, "type", "")).upper() != "PIPE":
@@ -1040,48 +1064,406 @@ def draw_pipe_support_symbols(
         p0 = proj.page(pts[0].xyz)
         p1 = proj.page(pts[-1].xyz)
         seg_len = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
-        if seg_len < 20.0:
+        if seg_len < 18.0:
             continue
         ux, uy = (p1[0] - p0[0]) / seg_len, (p1[1] - p0[1]) / seg_len
-        for frac in (0.33, 0.50, 0.67):
+        for frac in (0.30, 0.50, 0.70):
             mx = p0[0] + (p1[0] - p0[0]) * frac
             my = p0[1] + (p1[1] - p0[1]) * frac
             if _far_from_welds((mx, my), weld_dots, min_d=9.5):
-                candidates.append(((mx, my), (-uy, ux)))
+                candidates.append(((mx, my), (ux, uy), (-uy, ux)))
 
     if not candidates:
         return
     rng.shuffle(candidates)
-    chosen: list[tuple[tuple[float, float], tuple[float, float]]] = []
-    for pt, perp in candidates:
-        if all(math.hypot(pt[0] - c[0][0], pt[1] - c[0][1]) >= 14.0 for c in chosen):
-            chosen.append((pt, perp))
+    chosen: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float]]] = []
+    for cand in candidates:
+        if all(math.hypot(cand[0][0] - c[0][0], cand[0][1] - c[0][1]) >= 14.0 for c in chosen):
+            chosen.append(cand)
         if len(chosen) >= rng.randint(2, 5):
             break
 
     pdf.set_draw_color(0, 0, 0)
     pdf.set_text_color(0, 0, 0)
-    for idx, ((mx, my), (px, py)) in enumerate(chosen, start=1):
+    kinds = ["GS", "SS", "GS", "HGR", "AS"]
+    rng.shuffle(kinds)
+    for idx, ((mx, my), (ux, uy), (px, py)) in enumerate(chosen, start=1):
+        kind = kinds[(idx - 1) % len(kinds)]
         pdf.set_line_width(0.32)
-        if idx % 2 == 1:
-            bar_h = 1.9
-            for off in (-0.8, 0.8):
-                cx = mx + (-py) * off
-                cy = my + px * off
-                pdf.line(cx - px * bar_h, cy - py * bar_h, cx + px * bar_h, cy + py * bar_h)
+        if kind == "GS":
+            # Guided pipe shoe: V-shoe below + twin perpendicular guide bars straddling pipe + vertical stem
+            pdf.line(mx, my, mx - ux * 1.4, my + 2.8)
+            pdf.line(mx, my, mx + ux * 1.4, my + 2.8)
+            pdf.line(mx - 2.0, my + 2.8, mx + 2.0, my + 2.8)
+            for off in (-1.1, 1.1):
+                cx, cy = mx + ux * off, my + uy * off
+                pdf.line(cx - px * 2.1, cy - py * 2.1, cx + px * 2.1, cy + py * 2.1)
+            pdf.line(mx, my - 2.2, mx, my + 3.4)
+        elif kind == "SS":
+            # Sliding shoe: clean inverted V-triangle + horizontal base bar under pipe
+            pdf.line(mx, my, mx - 1.7, my + 3.0)
+            pdf.line(mx, my, mx + 1.7, my + 3.0)
+            pdf.line(mx - 2.2, my + 3.0, mx + 2.2, my + 3.0)
+        elif kind == "AS":
+            # Anchor: bold double X/cross ticks straddling pipe
+            pdf.set_line_width(0.42)
+            for off in (-0.9, 0.9):
+                cx, cy = mx + ux * off, my + uy * off
+                pdf.line(cx - px * 2.2, cy - py * 2.2, cx + px * 2.2, cy + py * 2.2)
+            pdf.line(mx - 1.8, my - 1.8, mx + 1.8, my + 1.8)
+            pdf.line(mx - 1.8, my + 1.8, mx + 1.8, my - 1.8)
         else:
-            tx, ty = mx + px * 4.0, my + py * 4.0
+            # Clevis / spring hanger: clamp + vertical rod + loop
+            tx, ty = mx, my - 4.8
+            pdf.line(mx - px * 1.6, my - py * 1.6, mx + px * 1.6, my + py * 1.6)
             pdf.line(mx, my, tx, ty)
-            pdf.line(tx - (-py) * 1.6, ty - px * 1.6, tx + (-py) * 1.6, ty + px * 1.6)
+            pdf.ellipse(tx - 1.0, ty - 2.0, 2.0, 2.0)
 
-        bx = max(rx + 2.0, min(rx + rw - 8.0, mx + px * 6.5 - 2.2))
-        by = max(ry + 2.0, min(ry + rh - 6.0, my + py * 6.5 - 2.0))
+        # Adjacent BOM item square (e.g. [4] or [3]) just off the support
+        bx = max(rx + 2.0, min(rx + rw - 8.0, mx - ux * 3.5 + px * 4.5 - 2.0))
+        by = max(ry + 2.0, min(ry + rh - 6.0, my - uy * 3.5 + py * 4.5 - 1.8))
         if _far_from_welds((bx, by), weld_dots, min_d=8.5):
+            pdf.set_line_width(0.24)
+            pdf.line(mx, my, bx + 2.0, by + 1.8)
             pdf.set_fill_color(255, 255, 255)
-            pdf.rect(bx, by, 4.4, 3.6, style="DF")
+            pdf.rect(bx, by, 4.0, 3.4, style="DF")
+            pdf.set_font("Helvetica", size=4.5)
+            lbl = str(rng.choice(["3", "4", "5", "S4"]))
+            pdf.text(bx + 0.9, by + 2.5, lbl)
+
+        # Support tag box (e.g., 51-5101-S21-07-GS / SST-079) leadered above or below
+        box_w, box_h = 28.0, 6.2
+        tag_x = max(rx + 3.0, min(rx + rw - box_w - 3.0, mx + rng.choice([-1, 1]) * 14.0 - box_w / 2.0))
+        tag_y = max(ry + 3.0, min(ry + rh - box_h - 3.0, my + (-15.0 if my > ry + rh * 0.3 else 12.0)))
+        if _far_from_welds((tag_x + box_w / 2.0, tag_y + box_h / 2.0), weld_dots, min_d=14.0):
+            pdf.set_line_width(0.22)
+            pdf.line(mx, my, tag_x + box_w / 2.0, tag_y + (box_h if tag_y < my else 0.0))
+            pdf.set_fill_color(255, 255, 255)
+            pdf.rect(tag_x, tag_y, box_w, box_h, style="DF")
+            pdf.set_font("Helvetica", size=4.5)
+            ln1 = f"51-{rng.randint(5100, 5199)}-S{rng.randint(10, 29)}-{idx:02d}-{kind}"
+            ln2 = f"SST-0{rng.randint(60, 99)}"
+            pdf.text(tag_x + 1.5, tag_y + 2.6, ln1)
+            pdf.text(tag_x + 7.5, tag_y + 5.2, ln2)
+
+
+# ---------------------------------------------------------------------------
+# Opt-in v4 Non-Weld Realism Layers: Flow Arrows, Insulation, Continuations,
+# and Heavy Stacked Dimension Chains
+# ---------------------------------------------------------------------------
+
+def draw_insulation_envelope(
+    canvas: Any,
+    proj: Any,
+    comps: list[tuple[Any, str]],
+    seed_text: str,
+) -> None:
+    """Draw twin parallel dashed insulation jacket lines straddling straight PIPE runs."""
+    pdf = canvas.pdf
+    rng = _rng_for(f"{seed_text}:insulation")
+    offset_mm = rng.uniform(1.8, 2.6)
+    with pdf.local_context():
+        pdf.set_draw_color(60, 60, 60)
+        pdf.set_line_width(0.18)
+        for comp, _ref in comps:
+            if str(getattr(comp, "type", "")).upper() != "PIPE":
+                continue
+            pts = comp.all_points()
+            if len(pts) < 2:
+                continue
+            p0 = proj.page(pts[0].xyz)
+            p1 = proj.page(pts[-1].xyz)
+            seg_len = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+            if seg_len < 10.0:
+                continue
+            ux, uy = (p1[0] - p0[0]) / seg_len, (p1[1] - p0[1]) / seg_len
+            px, py = -uy * offset_mm, ux * offset_mm
+            # Trim slightly inside endpoints so insulation stops cleanly at fittings/flanges
+            trim = min(2.2, seg_len * 0.14)
+            a0 = (p0[0] + ux * trim, p0[1] + uy * trim)
+            a1 = (p1[0] - ux * trim, p1[1] - uy * trim)
+            for sgn in (-1.0, 1.0):
+                canvas.dashed(
+                    (a0[0] + px * sgn, a0[1] + py * sgn),
+                    (a1[0] + px * sgn, a1[1] + py * sgn),
+                    width=0.18,
+                    dash=2.2,
+                    record=False,
+                )
+
+
+def draw_flow_arrows(
+    canvas: Any,
+    proj: Any,
+    comps: list[tuple[Any, str]],
+    weld_dots: list[tuple[float, float]],
+    seed_text: str,
+) -> None:
+    """Draw 1-3 solid-black filled inline flow-direction arrowheads on straight pipe runs.
+
+    Zero ground-truth welds: teaches vision models not to confuse dark inline
+    flow arrowheads (or adjacent [1] pipe item tags) with weld dots.
+    """
+    pdf = canvas.pdf
+    rng = _rng_for(f"{seed_text}:flow_arrows")
+    cands: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float]]] = []
+    for comp, _ref in comps:
+        if str(getattr(comp, "type", "")).upper() != "PIPE":
+            continue
+        pts = comp.all_points()
+        if len(pts) < 2:
+            continue
+        p0 = proj.page(pts[0].xyz)
+        p1 = proj.page(pts[-1].xyz)
+        seg_len = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+        if seg_len < 16.0:
+            continue
+        ux, uy = (p1[0] - p0[0]) / seg_len, (p1[1] - p0[1]) / seg_len
+        for frac in (0.35, 0.50, 0.65):
+            mx = p0[0] + (p1[0] - p0[0]) * frac
+            my = p0[1] + (p1[1] - p0[1]) * frac
+            if _far_from_welds((mx, my), weld_dots, min_d=9.0):
+                cands.append(((mx, my), (ux, uy), (-uy, ux)))
+
+    if not cands:
+        return
+    rng.shuffle(cands)
+    picked: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float]]] = []
+    for c in cands:
+        if all(math.hypot(c[0][0] - p[0][0], c[0][1] - p[0][1]) >= 16.0 for p in picked):
+            picked.append(c)
+        if len(picked) >= rng.randint(1, 3):
+            break
+
+    pdf.set_draw_color(0, 0, 0)
+    pdf.set_fill_color(0, 0, 0)
+    pdf.set_text_color(0, 0, 0)
+    for (mx, my), (ux, uy), (px, py) in picked:
+        sgn = rng.choice((-1.0, 1.0))
+        dx, dy = ux * sgn, uy * sgn
+        tip = (mx + dx * 1.8, my + dy * 1.8)
+        base = (mx - dx * 1.6, my - dy * 1.6)
+        w_half = 1.05
+        tri = [
+            tip,
+            (base[0] + px * w_half, base[1] + py * w_half),
+            (base[0] - px * w_half, base[1] - py * w_half),
+        ]
+        pdf.set_line_width(0.2)
+        pdf.polygon(tri, style="DF")
+        # Often accompanied by a small [1] pipe item square right next to the flow arrow
+        if rng.random() < 0.7:
+            bx, by = mx + px * 3.8 - 1.7, my + py * 3.8 - 1.6
+            if _far_from_welds((bx, by), weld_dots, min_d=8.0):
+                pdf.set_fill_color(255, 255, 255)
+                pdf.rect(bx, by, 3.4, 3.0, style="DF")
+                pdf.set_font("Helvetica", size=4.4)
+                pdf.text(bx + 1.0, by + 2.2, str(rng.choice(["1", "2"])))
+                pdf.set_fill_color(0, 0, 0)
+
+
+def draw_dashed_continuations(
+    canvas: Any,
+    doc: Any,
+    proj: Any,
+    comps: list[tuple[Any, str]],
+    weld_dots: list[tuple[float, float]],
+    draw_region: tuple[float, float, float, float],
+    seed_text: str,
+) -> None:
+    """Draw 1-2 realistic dashed continuation stubs + dashed continuation elbows + break squiggles
+    at true open spool endpoints with CONT'D ON DWG callouts (ZERO ground-truth welds on dashed side).
+    """
+    from .geometry import open_ends as _open_ends
+
+    pdf = canvas.pdf
+    rng = _rng_for(f"{seed_text}:continuations")
+    rx, ry, rw, rh = draw_region
+
+    candidates: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for comp, end_pt in _open_ends(doc):
+        ctype = str(getattr(comp, "type", "")).upper()
+        if "CAP" in ctype or "BLIND" in ctype:
+            continue
+        eps = list(getattr(comp, "end_points", ()) or ())
+        if len(eps) < 2:
+            continue
+        p_open = proj.page(end_pt.xyz)
+        other = eps[1] if math.dist(eps[0].xyz, end_pt.xyz) < math.dist(eps[1].xyz, end_pt.xyz) else eps[0]
+        p_in = proj.page(other.xyz)
+        dx, dy = p_open[0] - p_in[0], p_open[1] - p_in[1]
+        d = math.hypot(dx, dy)
+        if d < 1e-4:
+            continue
+        candidates.append((p_open, (dx / d, dy / d)))
+
+    if not candidates:
+        return
+    rng.shuffle(candidates)
+
+    pdf.set_draw_color(0, 0, 0)
+    pdf.set_text_color(0, 0, 0)
+    drawn = 0
+    for (ex, ey), (ox, oy) in candidates:
+        if drawn >= 2:
+            break
+        stub_len = rng.uniform(7.5, 11.5)
+        bend_len = rng.uniform(6.5, 10.5)
+        p_bend = (ex + ox * stub_len, ey + oy * stub_len)
+        # Turn vertically (down or up) or iso-axis toward sheet interior for the phantom elbow
+        b_dir = (0.0, 1.0) if p_bend[1] < ry + rh * 0.72 else (0.0, -1.0)
+        if abs(oy) > 0.85:
+            b_dir = (math.cos(math.radians(30)) * (1.0 if p_bend[0] < rx + rw * 0.5 else -1.0),
+                     math.sin(math.radians(30)))
+        p_end = (p_bend[0] + b_dir[0] * bend_len, p_bend[1] + b_dir[1] * bend_len)
+        if not (rx + 2.0 < p_end[0] < rx + rw - 2.0 and ry + 2.0 < p_end[1] < ry + rh - 2.0):
+            # Try shorter stub if near sheet margin
+            p_bend = (ex + ox * 5.5, ey + oy * 5.5)
+            p_end = (p_bend[0] + b_dir[0] * 5.5, p_bend[1] + b_dir[1] * 5.5)
+            if not (rx + 1.5 < p_end[0] < rx + rw - 1.5 and ry + 1.5 < p_end[1] < ry + rh - 1.5):
+                continue
+        if not _far_from_welds(p_bend, weld_dots, min_d=6.0):
+            continue
+
+        # Dashed phantom continuation stub + dashed continuation elbow (belongs to adjacent sheet!)
+        canvas.dashed((ex, ey), p_bend, width=0.32, dash=2.0, record=False)
+        canvas.dashed(p_bend, p_end, width=0.32, dash=2.0, record=False)
+
+        # S-curve pipe-break squiggle at end of dashed continuation
+        bpx, bpy = -b_dir[1], b_dir[0]
+        pdf.set_line_width(0.28)
+        s_pts = [
+            (p_end[0] - bpx * 3.0, p_end[1] - bpy * 3.0),
+            (p_end[0] - bpx * 1.2 + b_dir[0] * 1.1, p_end[1] - bpy * 1.2 + b_dir[1] * 1.1),
+            (p_end[0] + bpx * 1.2 - b_dir[0] * 1.1, p_end[1] + bpy * 1.2 - b_dir[1] * 1.1),
+            (p_end[0] + bpx * 3.0, p_end[1] + bpy * 3.0),
+        ]
+        for a, b in zip(s_pts, s_pts[1:]):
+            pdf.line(a[0], a[1], b[0], b[1])
+
+        # CONT'D ON / FROM DWG callout block leadered to the continuation seam
+        side = -1.0 if ex < rx + rw * 0.5 else 1.0
+        tx = max(rx + 4.0, min(rx + rw - 38.0, ex + side * 22.0 - (14.0 if side < 0 else 0.0)))
+        ty = max(ry + 8.0, min(ry + rh - 18.0, ey - 10.0))
+        if _far_from_welds((tx + 12.0, ty + 4.0), weld_dots, min_d=14.0):
+            pdf.set_line_width(0.22)
+            pdf.line(ex, ey, tx + (30.0 if side < 0 else 0.0), ty + 4.5)
             pdf.set_font("Helvetica", size=4.6)
-            lbl = str(rng.choice(["4", "5", "S4", "S8"]))
-            pdf.text(bx + 0.8, by + 2.6, lbl)
+            hdr = "CONT'D ON" if drawn == 0 else "CONT'D FROM"
+            lines = [
+                hdr,
+                "DWG",
+                f'{rng.choice(["1.5", "2", "4", "6"])}"-150S1-{rng.randint(1000, 9999)}-C-{rng.randint(1, 5)}',
+                f"E {rng.randint(1, 99)}'-{rng.randint(1, 11)} {rng.choice(['1/4', '5/16', '1/2'])}\"",
+                f"EL +{rng.randint(10, 120)}'-{rng.randint(1, 11)} {rng.choice(['3/16', '7/8', '1/2'])}\"",
+            ]
+            for li, ltxt in enumerate(lines):
+                pdf.text(tx, ty + li * 2.5, ltxt)
+        drawn += 1
+
+
+def draw_stacked_dim_chains(
+    canvas: Any,
+    proj: Any,
+    comps: list[tuple[Any, str]],
+    weld_dots: list[tuple[float, float]],
+    draw_region: tuple[float, float, float, float],
+    seed_text: str,
+) -> None:
+    """Draw 1-2 realistic multi-segment stacked dimension chains with dark filled opposed
+    arrowheads (▼▲) and crossing witness/extension lines cleanly offset off the active pipe.
+
+    Always rendered in thin black ink (even on red piping) to teach vision models
+    never to place welds on offset dimension chains or opposed dimension arrowheads.
+    """
+    pdf = canvas.pdf
+    rng = _rng_for(f"{seed_text}:stacked_dims")
+    rx, ry, rw, rh = draw_region
+    if not weld_dots:
+        return
+
+    # Bounding box of active piping
+    xs = [p[0] for p in weld_dots]
+    ys = [p[1] for p in weld_dots]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+
+    pdf.set_draw_color(0, 0, 0)
+    pdf.set_fill_color(0, 0, 0)
+    pdf.set_text_color(0, 0, 0)
+
+    def _filled_tri(tip: tuple[float, float], back_dir: tuple[float, float]) -> None:
+        bx, by = back_dir
+        px, py = -by, bx
+        base = (tip[0] + bx * 2.3, tip[1] + by * 2.3)
+        pdf.polygon(
+            [
+                tip,
+                (base[0] + px * 0.65, base[1] + py * 0.65),
+                (base[0] - px * 0.65, base[1] - py * 0.65),
+            ],
+            style="F",
+        )
+
+    # 1) Vertical stacked dimension chain offset right (or left) of the spool
+    cx_candidates = [max_x + rng.uniform(16.0, 26.0), min_x - rng.uniform(16.0, 26.0)]
+    for cx in cx_candidates:
+        if not (rx + 10.0 < cx < rx + rw - 14.0):
+            continue
+        top_y = max(ry + 12.0, min_y - 4.0)
+        bot_y = min(ry + rh - 14.0, max_y + 4.0)
+        if bot_y - top_y < 28.0:
+            continue
+        n_segs = rng.randint(3, 4)
+        step = (bot_y - top_y) / n_segs
+        ys_chain = [top_y + i * step for i in range(n_segs + 1)]
+        if not all(_far_from_welds((cx, yy), weld_dots, min_d=12.0) for yy in ys_chain):
+            continue
+
+        pdf.set_line_width(0.20)
+        # Main vertical chain line + crossing extension ticks back toward spool
+        pdf.line(cx, top_y, cx, bot_y)
+        ext_dir = -1.0 if cx > max_x else 1.0
+        for yy in ys_chain:
+            pdf.line(cx - ext_dir * 3.0, yy, cx + ext_dir * rng.uniform(10.0, 18.0), yy)
+        # Opposed dark filled arrowheads at every segment break
+        for y0, y1 in zip(ys_chain, ys_chain[1:]):
+            _filled_tri((cx, y0), (0.0, 1.0))
+            _filled_tri((cx, y1), (0.0, -1.0))
+            # Dimension text right beside midpoint
+            ym = 0.5 * (y0 + y1)
+            pdf.set_font("Helvetica", size=4.8)
+            dim_txt = f"{rng.randint(1, 6)}'-{rng.randint(1, 11)} {rng.choice(['1/4', '1/2', '3/8', '7/8'])}\""
+            pdf.text(cx + (2.0 if ext_dir < 0 else -14.0), ym + 1.5, dim_txt)
+        break
+
+    # 2) Second stacked horizontal / iso-30 dimension chain below or above the spool
+    cy_candidates = [max_y + rng.uniform(14.0, 22.0), min_y - rng.uniform(14.0, 22.0)]
+    for cy in cy_candidates:
+        if not (ry + 12.0 < cy < ry + rh - 12.0):
+            continue
+        lx0 = max(rx + 12.0, min_x)
+        lx1 = min(rx + rw - 14.0, max_x)
+        if lx1 - lx0 < 36.0:
+            continue
+        n_segs = rng.randint(2, 3)
+        step = (lx1 - lx0) / n_segs
+        xs_chain = [lx0 + i * step for i in range(n_segs + 1)]
+        if not all(_far_from_welds((xx, cy), weld_dots, min_d=12.0) for xx in xs_chain):
+            continue
+        pdf.set_line_width(0.20)
+        pdf.line(lx0, cy, lx1, cy)
+        ext_y = -1.0 if cy > max_y else 1.0
+        for xx in xs_chain:
+            pdf.line(xx, cy - ext_y * 2.5, xx, cy + ext_y * rng.uniform(8.0, 14.0))
+        for x0, x1 in zip(xs_chain, xs_chain[1:]):
+            _filled_tri((x0, cy), (1.0, 0.0))
+            _filled_tri((x1, cy), (-1.0, 0.0))
+            xm = 0.5 * (x0 + x1)
+            pdf.set_font("Helvetica", size=4.8)
+            dim_txt = f"{rng.randint(2, 14)}'-{rng.randint(0, 11)}\""
+            pdf.text(xm - 4.0, cy - 1.4, dim_txt)
+        break
 
 
 # ---------------------------------------------------------------------------

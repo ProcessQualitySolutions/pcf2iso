@@ -150,7 +150,17 @@ def add_render_style_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--add-clutter", action="store_true", default=None,
                         help="add synthetic pipe-support, continuation, and revision callout annotations")
     parser.add_argument("--add-pipe-supports", action="store_true", default=None,
-                        help="add non-weld pipe-support/hanger clamp symbols along straight pipe runs")
+                        help="add non-weld pipe-support (SS/GS/AS/HGR) symbols along straight pipe runs")
+    parser.add_argument("--add-flow-arrows", action="store_true", default=None,
+                        help="add solid-black inline flow-direction arrows on straight pipe runs")
+    parser.add_argument("--add-continuations", action="store_true", default=None,
+                        help="add dashed continuation stubs, phantom elbows, and break squiggles at open ends")
+    parser.add_argument("--add-insulation", action="store_true", default=None,
+                        help="add parallel dashed insulation envelope lines straddling pipe runs")
+    parser.add_argument("--heavy-dim-arrows", action="store_true", default=None,
+                        help="use solid filled dimension arrowheads and add offset stacked dimension chains")
+    parser.add_argument("--blank-bom", action="store_true", default=None,
+                        help="render an empty/blank BOM table (simplified web-redliner style)")
     parser.add_argument("--add-distractors", action="store_true", default=None,
                         help="add non-weld 2D structural detail, inline legend, highlighter, and IFC stamp")
     parser.add_argument("--add-redlines", action="store_true", default=None,
@@ -167,7 +177,9 @@ def render_style_overrides(args: argparse.Namespace) -> dict:
     keys = ("line_weight_scale", "dimension_font_scale", "dimension_style",
             "group_cuts_by_length", "sheet_theme", "bom_side", "ink_color",
             "color_cad_layers", "weld_mark_style", "add_clutter",
-            "add_pipe_supports", "add_distractors", "add_redlines",
+            "add_pipe_supports", "add_flow_arrows", "add_continuations",
+            "add_insulation", "heavy_dim_arrows", "blank_bom",
+            "add_distractors", "add_redlines",
             "spool_scale", "spool_offset_x", "spool_offset_y")
     out = {key: getattr(args, key) for key in keys if getattr(args, key, None) is not None}
     if getattr(args, "hide_cut_table", None):

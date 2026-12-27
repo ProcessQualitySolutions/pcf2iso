@@ -93,3 +93,25 @@ def test_cli_flags_end_to_end(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stderr
     assert (tmp_path / "demo_spool.pdf").is_file()
     assert (tmp_path / "demo_spool_welds.csv").is_file()
+
+
+def test_v4_opt_in_flags_preserve_weld_count(tmp_path: Path) -> None:
+    doc = parse_document(DEMO_PCF.read_text(encoding="utf-8"), source_path=str(DEMO_PCF))
+    res_classic = render_pdf(doc, tmp_path / "classic.pdf", RenderOptions())
+    res_v4 = render_pdf(
+        doc,
+        tmp_path / "v4.pdf",
+        RenderOptions(
+            sheet_theme="euro_grid",
+            add_pipe_supports=True,
+            add_flow_arrows=True,
+            add_continuations=True,
+            add_insulation=True,
+            heavy_dim_arrows=True,
+            blank_bom=True,
+            show_weld_summary=False,
+        ),
+    )
+    assert (tmp_path / "v4.pdf").is_file()
+    # Non-weld realism overlays must never alter ground-truth weld counts
+    assert len(res_v4.welds) == len(res_classic.welds)

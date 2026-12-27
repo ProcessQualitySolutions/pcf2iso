@@ -72,8 +72,10 @@ from .skeys import (classify, filter_symbol, is_annotation_symbol, is_blind_flan
                     looks_like_flange, valve_operator, valve_subtype)
 from .themes import (BOM_SIDES, INK_COLORS, SHEET_THEMES, WELD_MARK_STYLES,
                      apply_spool_viewport, draw_cad_clutter, draw_cad_redlines,
-                     draw_cyan_iso_pad_background, draw_hard_distractors,
-                     draw_pipe_support_symbols, draw_styled_weld_symbol,
+                     draw_cyan_iso_pad_background, draw_dashed_continuations,
+                     draw_flow_arrows, draw_hard_distractors,
+                     draw_insulation_envelope, draw_pipe_support_symbols,
+                     draw_stacked_dim_chains, draw_styled_weld_symbol,
                      draw_themed_bom_panel, draw_themed_border,
                      draw_themed_north_arrow, draw_themed_title_block, ink_rgb,
                      theme_layout_regions)
@@ -186,7 +188,12 @@ class RenderOptions:
     color_cad_layers: bool = False   # red piping + teal dims + black BOM/annotations
     weld_mark_style: str = "default" # default | small_dot | tick | square | x_mark
     add_clutter: bool = False        # realistic hanger/support/continuation callouts
-    add_pipe_supports: bool = False  # non-weld hanger/clamp symbols ON straight runs
+    add_pipe_supports: bool = False  # non-weld hanger/shoe/guide/anchor symbols ON straight runs
+    add_flow_arrows: bool = False    # non-weld solid-black inline flow-direction arrows on pipe runs
+    add_continuations: bool = False  # non-weld dashed continuation stubs + elbows + break squiggles
+    add_insulation: bool = False     # parallel dashed insulation envelope lines straddling pipe runs
+    heavy_dim_arrows: bool = False   # solid filled dim arrowheads + offset stacked dimension chains
+    blank_bom: bool = False          # render empty/blank BOM table (web-redliner style)
     add_distractors: bool = False    # 2D structural detail, inline legend, highlighter, stamp
     add_redlines: bool = False       # optional engineering RFI redline callouts
     spool_scale: float = 1.0         # viewport zoom (0.50-1.05; 1.0 = default)
@@ -910,10 +917,12 @@ class _Canvas:
 
     def __init__(self, pdf, bounds: tuple[float, float, float, float] | None = None,
                  spread: float = 1.0, *, line_weight_scale: float = 1.0,
-                 dimension_font_scale: float = 1.0, dimension_style: str = "auto"):
+                 dimension_font_scale: float = 1.0, dimension_style: str = "auto",
+                 heavy_dim_arrows: bool = False):
         self.line_weight_scale = line_weight_scale
         self.dimension_font_scale = dimension_font_scale
         self.dimension_style = dimension_style
+        self.heavy_dim_arrows = heavy_dim_arrows
         self.pdf = pdf
         self.label_boxes: list[tuple[float, float, float, float]] = []
         self.crowded_callouts: list[str] = []
@@ -1258,6 +1267,7 @@ def render_pdf(
         line_weight_scale=options.line_weight_scale,
         dimension_font_scale=options.dimension_font_scale,
         dimension_style=options.dimension_style,
+        heavy_dim_arrows=options.heavy_dim_arrows,
     )
 
     comps: list[tuple[Component, str]] = []
@@ -1315,6 +1325,11 @@ def render_pdf(
             for c in pl.real_components():
                 jcomps.append((c, pl.reference))
         draw_jacket_underlay(canvas, projector, comps, jdoc)
+
+    # ---- optional insulation envelope (drawn under core piping) -----------
+    seed_key = options.drawing_no or (doc.pipelines[0].reference if doc.pipelines else "iso")
+    if options.add_insulation:
+        draw_insulation_envelope(canvas, projector, comps, seed_key)
 
     # ---- symbol pass -----------------------------------------------------
     flange_face_pts, planes, flanged_ports = _assembly_planes(doc, projector)
@@ -1484,8 +1499,7 @@ def render_pdf(
         warnings.append(f"{len(canvas.crowded_callouts)} boxed callout(s) could not avoid "
                         f"adjacent marks ({items}); review at print size or split the sheet")
 
-    # ---- optional CAD clutter, pipe supports, distractors & redlines ------
-    seed_key = options.drawing_no or (doc.pipelines[0].reference if doc.pipelines else "iso")
+    # ---- optional CAD clutter, pipe supports, flow arrows, continuations, distractors & redlines
     bom_rect = (
         (bom_x, border + 2, bom_w - 2, page_h - 2 * border - title_h - 4)
         if options.show_bom and bom_w > 0 else None
@@ -1493,6 +1507,14 @@ def render_pdf(
     if options.add_pipe_supports:
         draw_pipe_support_symbols(canvas, options.sheet_theme, projector, comps,
                                   weld_dots, base_draw_region, seed_key)
+    if options.add_flow_arrows:
+        draw_flow_arrows(canvas, projector, comps, weld_dots, seed_key)
+    if options.add_continuations:
+        draw_dashed_continuations(canvas, doc, projector, comps, weld_dots,
+                                  base_draw_region, seed_key)
+    if options.heavy_dim_arrows:
+        draw_stacked_dim_chains(canvas, projector, comps, weld_dots,
+                                base_draw_region, seed_key)
     if options.add_clutter:
         draw_cad_clutter(canvas, options.sheet_theme, base_draw_region,
                          anchors, weld_dots, welds, seed_key)
@@ -1531,6 +1553,7 @@ def render_pdf(
                 w=bom_w - 2, h=page_h - 2 * border - title_h - 4,
                 show_weld_summary=options.show_weld_summary,
                 seed_text=seed_key,
+                blank_bom=options.blank_bom,
             )
     if bom_truncated:
         warnings.append("BOM truncated on the sheet -- split this drawing into smaller spools")
@@ -3364,6 +3387,16 @@ def _draw_offset_box(canvas: _Canvas, proj: Projector, dim: Dimension,
 def _draw_arrowhead(canvas: _Canvas, tip: Vec2, direction: Vec2) -> None:
     """An arrowhead at ``tip`` whose barbs run back along ``direction``."""
     perp = _v2_perp(direction)
+    if canvas.heavy_dim_arrows:
+        base = _v2_add(tip, _v2_scale(direction, _ARROW_MM * 1.25))
+        half = _ARROW_HALF_MM * 1.35
+        tri = [
+            tip,
+            _v2_add(base, _v2_scale(perp, half)),
+            _v2_add(base, _v2_scale(perp, -half)),
+        ]
+        canvas.pdf.polygon(tri, style="F")
+        return
     base = _v2_add(tip, _v2_scale(direction, _ARROW_MM))
     canvas.polyline([
         _v2_add(base, _v2_scale(perp, _ARROW_HALF_MM)), tip,
