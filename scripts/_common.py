@@ -111,6 +111,13 @@ def collect_pcf_files(args: list[str]) -> list[Path]:
     return out
 
 
+def _line_weight_scale(value: str) -> float:
+    scale = float(value)
+    if not 0.50 <= scale <= 1.25:
+        raise argparse.ArgumentTypeError("must be between 0.50 and 1.25")
+    return scale
+
+
 def _drawing_scale(value: str) -> float:
     scale = float(value)
     if not 0.8 <= scale <= 1.25:
@@ -119,8 +126,8 @@ def _drawing_scale(value: str) -> float:
 
 
 def add_render_style_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--line-weight-scale", type=_drawing_scale, metavar="FACTOR",
-                        help="drawing stroke multiplier, 0.8–1.25 (default 1.0)")
+    parser.add_argument("--line-weight-scale", type=_line_weight_scale, metavar="FACTOR",
+                        help="drawing stroke multiplier, 0.50–1.35 (default 1.0)")
     parser.add_argument("--dimension-font-scale", type=_drawing_scale, metavar="FACTOR",
                         help="dimension text multiplier, 0.8–1.25 (default 1.0)")
     parser.add_argument("--group-cuts-by-length", action="store_true", default=None,
@@ -128,12 +135,33 @@ def add_render_style_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--dimension-style", choices=("auto", "leader"),
                         help="auto (default) or favor leadered dimensions; very short "
                              "spans still use outside arrows")
+    parser.add_argument("--sheet-theme", choices=("classic", "isogen", "refinery_ta", "euro_grid"),
+                        help="sheet layout theme: classic (default), isogen, refinery_ta, or euro_grid")
+    parser.add_argument("--weld-mark-style", choices=("default", "small_dot", "tick", "square"),
+                        help="weld symbol style: default, small_dot, tick, or square")
+    parser.add_argument("--hide-cut-table", action="store_true", default=None,
+                        help="omit the cut list table from the BOM panel")
+    parser.add_argument("--add-clutter", action="store_true", default=None,
+                        help="add synthetic pipe-support, continuation, and revision callout annotations")
+    parser.add_argument("--add-redlines", action="store_true", default=None,
+                        help="add synthetic engineering RFI redline callouts")
+    parser.add_argument("--spool-scale", type=float, metavar="FACTOR",
+                        help="scale piping spool within the drawing viewport, 0.50-1.05 (default 1.0)")
+    parser.add_argument("--spool-offset-x", type=float, metavar="FRAC",
+                        help="horizontal viewport shift fraction, -0.25..0.25 (default 0.0)")
+    parser.add_argument("--spool-offset-y", type=float, metavar="FRAC",
+                        help="vertical viewport shift fraction, -0.25..0.25 (default 0.0)")
 
 
 def render_style_overrides(args: argparse.Namespace) -> dict:
     keys = ("line_weight_scale", "dimension_font_scale", "dimension_style",
-            "group_cuts_by_length")
-    return {key: getattr(args, key) for key in keys if getattr(args, key) is not None}
+            "group_cuts_by_length", "sheet_theme", "weld_mark_style",
+            "add_clutter", "add_redlines", "spool_scale",
+            "spool_offset_x", "spool_offset_y")
+    out = {key: getattr(args, key) for key in keys if getattr(args, key, None) is not None}
+    if getattr(args, "hide_cut_table", None):
+        out["show_cut_table"] = False
+    return out
 
 
 def resolve_render_options(pcf_path: Path, cli_overrides: dict) -> RenderOptions:

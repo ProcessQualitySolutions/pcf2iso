@@ -70,6 +70,11 @@ from .model import Component, PcfDocument, Point
 from .skeys import (classify, filter_symbol, is_annotation_symbol, is_blind_flange,
                     is_instrument_valve, is_slip_on_flange, is_weld_coupling,
                     looks_like_flange, valve_operator, valve_subtype)
+from .themes import (SHEET_THEMES, WELD_MARK_STYLES, apply_spool_viewport,
+                     draw_cad_clutter, draw_cad_redlines, draw_styled_weld_symbol,
+                     draw_themed_bom_panel, draw_themed_border,
+                     draw_themed_north_arrow, draw_themed_title_block,
+                     theme_layout_regions)
 from .units import bore_to_nps, coord_to_inch_factor, format_feet_inches, format_nps
 from .welds import (GAP_COUPLING_MAX_INCHES, Weld, component_spools,
                     derive_welds)
@@ -172,6 +177,14 @@ class RenderOptions:
     # Title-block revision metadata
     rev_desc: str = ""
     rev_rows: list[str] = field(default_factory=list)
+    # Opt-in styling themes & annotation flags (default = classic unchanged UX)
+    sheet_theme: str = "classic"     # classic | isogen | refinery_ta | euro_grid
+    weld_mark_style: str = "default" # default | small_dot | tick | square
+    add_clutter: bool = False        # realistic hanger/support/continuation callouts
+    add_redlines: bool = False       # optional engineering RFI redline callouts
+    spool_scale: float = 1.0         # viewport zoom (0.50-1.05; 1.0 = default)
+    spool_offset_x: float = 0.0      # viewport shift (-0.25..0.25)
+    spool_offset_y: float = 0.0      # viewport shift (-0.25..0.25)
     # Benchmark / training-only visual simulation flags (do not enable on
     # production shop drawings).
     show_iso_grid: bool = False
@@ -1195,10 +1208,14 @@ def render_pdf(
         ) from exc
 
     options = options or RenderOptions()
-    for label, scale in (("line weight scale", options.line_weight_scale),
-                         ("dimension font scale", options.dimension_font_scale)):
-        if not 0.8 <= scale <= 1.25:
-            raise ValueError(f"{label} must be between 0.8 and 1.25")
+    if not 0.50 <= options.line_weight_scale <= 1.25:
+        raise ValueError("line weight scale must be between 0.50 and 1.25")
+    if not 0.8 <= options.dimension_font_scale <= 1.25:
+        raise ValueError("dimension font scale must be between 0.8 and 1.25")
+    if options.sheet_theme not in SHEET_THEMES:
+        raise ValueError(f"sheet theme must be one of {SHEET_THEMES}")
+    if options.weld_mark_style not in WELD_MARK_STYLES:
+        raise ValueError(f"weld mark style must be one of {WELD_MARK_STYLES}")
     if options.dimension_style not in ("auto", "leader"):
         raise ValueError("dimension style must be auto or leader")
     if options.not_to_scale and not (
@@ -1218,13 +1235,11 @@ def render_pdf(
     pdf.set_draw_color(0, 0, 0)
 
     # ---- layout regions -------------------------------------------------
-    border = 6.0
-    bom_w = page_w * 0.24 if options.show_bom else 0.0
-    title_h = page_h * 0.16
-    draw_region = (
-        border + 2, border + 2,
-        page_w - 2 * border - bom_w - 4,
-        page_h - 2 * border - title_h - 4,
+    border, bom_w, title_h, base_draw_region = theme_layout_regions(
+        options.sheet_theme, page_w, page_h, options.show_bom
+    )
+    draw_region = apply_spool_viewport(
+        base_draw_region, options.spool_scale, options.spool_offset_x, options.spool_offset_y
     )
     spread = max(0.4, min(3.0, options.balloon_spread))
     canvas = _Canvas(
@@ -1319,7 +1334,8 @@ def render_pdf(
         if not options.hide_weld_symbols:
             canvas.weld_boxes.append((dot[0] - 1.2, dot[1] - 1.2, 2.4, 2.4))
             _draw_weld_symbol(canvas, projector, weld, dot,
-                              outlet_axes=frame[1:] if frame else None)
+                              outlet_axes=frame[1:] if frame else None,
+                              style=options.weld_mark_style)
         nps = format_nps(bore_to_nps(weld.bore, doc.units_bore)) if weld.bore else "?"
         weld_positions.append(WeldPosition(
             number=weld.number, label=weld.label, joint=weld.joint, nps=nps,
@@ -1437,22 +1453,50 @@ def render_pdf(
         warnings.append(f"{len(canvas.crowded_callouts)} boxed callout(s) could not avoid "
                         f"adjacent marks ({items}); review at print size or split the sheet")
 
+    # ---- optional CAD clutter & engineering redlines (collision-aware) ----
+    seed_key = options.drawing_no or (doc.pipelines[0].reference if doc.pipelines else "iso")
+    if options.add_clutter:
+        draw_cad_clutter(canvas, options.sheet_theme, base_draw_region,
+                         anchors, weld_dots, welds, seed_key)
+    if options.add_redlines:
+        draw_cad_redlines(canvas, base_draw_region, weld_dots, seed_key)
+
     # ---- furniture ----------------------------------------------------------
-    _draw_border(canvas, page_w, page_h, border)
-    _draw_north_arrow(canvas, projector, (draw_region[0] + 8, draw_region[1] + 10))
+    if options.sheet_theme == "classic":
+        _draw_border(canvas, page_w, page_h, border)
+        _draw_north_arrow(canvas, projector, (base_draw_region[0] + 8, base_draw_region[1] + 10))
+    else:
+        draw_themed_border(canvas, options.sheet_theme, page_w, page_h, border)
+        draw_themed_north_arrow(canvas, options.sheet_theme, projector,
+                                (base_draw_region[0] + 8, base_draw_region[1] + 10))
     bom_truncated, remaining_cuts = False, []
     if options.show_bom:
-        bom_truncated, remaining_cuts = _draw_bom_panel(
-            canvas, bom_rows, cut_rows, welds, doc,
-            x=page_w - border - bom_w, y=border + 2,
-            w=bom_w - 2, h=page_h - 2 * border - title_h - 4,
-            show_cut_table=options.show_cut_table,
-            show_weld_summary=options.show_weld_summary, grouped_cuts=grouped)
+        if options.sheet_theme == "classic":
+            bom_truncated, remaining_cuts = _draw_bom_panel(
+                canvas, bom_rows, cut_rows, welds, doc,
+                x=page_w - border - bom_w, y=border + 2,
+                w=bom_w - 2, h=page_h - 2 * border - title_h - 4,
+                show_cut_table=options.show_cut_table,
+                show_weld_summary=options.show_weld_summary, grouped_cuts=grouped)
+        else:
+            bom_truncated = draw_themed_bom_panel(
+                canvas, options.sheet_theme, bom_rows, welds, doc,
+                x=page_w - border - bom_w, y=border + 2,
+                w=bom_w - 2, h=page_h - 2 * border - title_h - 4,
+                show_weld_summary=options.show_weld_summary,
+                seed_text=seed_key,
+            )
     if bom_truncated:
         warnings.append("BOM truncated on the sheet -- split this drawing into smaller spools")
-        _draw_overflow_warning(canvas, draw_region, "BOM")
-    _draw_title_block(canvas, doc, options, x=border, y=page_h - border - title_h,
-                      w=page_w - 2 * border, h=title_h)
+        _draw_overflow_warning(canvas, base_draw_region, "BOM")
+    if options.sheet_theme == "classic":
+        _draw_title_block(canvas, doc, options, x=border, y=page_h - border - title_h,
+                          w=page_w - 2 * border, h=title_h)
+    else:
+        draw_themed_title_block(canvas, options.sheet_theme, doc, options,
+                                x=border, y=page_h - border - title_h,
+                                w=page_w - 2 * border, h=title_h,
+                                seed_text=seed_key)
 
     if notes_in_appendix:
         # The strip outside the border cannot collide with drawing content.
@@ -3119,8 +3163,9 @@ _SW_ARM_MM = 1.3        # along the run: the socket depth
 
 
 def _draw_weld_symbol(canvas: _Canvas, proj: Projector, weld: Weld,
-                      dot: Vec2, *, outlet_axes: tuple[Vec2, Vec2] | None = None) -> None:
-    """The symbol for one weld, chosen by joint type.
+                      dot: Vec2, *, outlet_axes: tuple[Vec2, Vec2] | None = None,
+                      style: str = "default") -> None:
+    """The symbol for one weld, chosen by joint type and optional mark style.
 
     A butt weld is a filled dot -- the whole joint is the circumference, and
     that is what a fabricator expects. A **socket** weld is not: the pipe,
@@ -3134,6 +3179,19 @@ def _draw_weld_symbol(canvas: _Canvas, proj: Projector, weld: Weld,
     and letting them into ``canvas.segments`` would start perturbing
     dimension placement on drawings that are otherwise unchanged.
     """
+    if style != "default":
+        along: Vec2 | None = None
+        across: Vec2 | None = None
+        if outlet_axes is not None:
+            along, across = outlet_axes
+        elif weld.insert_toward is not None:
+            cand = _v2_norm(_v2_sub(proj.page(weld.insert_toward), dot))
+            if cand != (0.0, 0.0):
+                along = cand
+                across = _iso_cross_dir(proj, along)
+        if draw_styled_weld_symbol(canvas, style, proj, weld, dot, along, across):
+            return
+
     if weld.joint != "SW" or (weld.insert_toward is None and outlet_axes is None):
         canvas.dot(dot, r=0.9)
         return
