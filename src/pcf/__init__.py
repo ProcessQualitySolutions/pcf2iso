@@ -13,6 +13,7 @@ from .dims import (
     sidecar_path,
     write_sidecar,
 )
+from .flow import FlowArrow, derive_flow_arrows
 from .jacket import (
     jacket_olet_dimensions,
     jacket_sections,
@@ -119,7 +120,7 @@ __all__ = [
     "SOURCE_DIR", "WORKING_DIR", "ZIP_RULE",
     "AddedWeld", "AttrLine", "BomLine", "BranchInfo", "Callout",
     "CarriedWeld", "Component", "ConnectivityGraph", "Continuation", "CutPiece",
-    "Dimension", "EndInfo", "KeySurvey", "MapItem", "MergeError", "MergeResult",
+    "Dimension", "EndInfo", "FlowArrow", "KeySurvey", "MapItem", "MergeError", "MergeResult",
     "PcfDocument", "Pipeline", "Point", "ProjectConfig", "RecordMatch",
     "RecordResult", "ReconcileResult", "RemovedWeld", "RenderOptions",
     "RenderResult", "SplitError", "SplitResult", "Weld", "WeldPosition",
@@ -130,7 +131,7 @@ __all__ = [
     "combine_file_options", "component_spools", "connection_from_skey",
     "count_field_welds",
     "coord_to_inch_factor", "coord_to_mm_factor",
-    "default_split_distance", "derive_welds", "distance_drawing_count",
+    "default_split_distance", "derive_flow_arrows", "derive_welds", "distance_drawing_count",
     "drawings_dir_for", "find_project_root", "find_stray_archives",
     "flood_values",
     "format_feet_inches",

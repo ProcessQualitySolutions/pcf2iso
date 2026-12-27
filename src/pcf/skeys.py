@@ -90,6 +90,8 @@ def classify(component_type: str) -> str:
         return "GAP"
     if t == "MULTI-PORT-COMPONENT":
         return "MULTIPORT"
+    if t == "FLOW-ARROW":
+        return "FLOW_ARROW"
     if t.startswith(("END-CONNECTION", "END-POSITION", "TAP-CONNECTION")):
         return "CONNECTION"
     if t.startswith("MESSAGE"):

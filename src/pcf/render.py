@@ -64,6 +64,7 @@ from .continuations import Continuation
 from .cutlist import CutPiece, build_cutlist
 from .dims import (DEFAULT_OFFSET_MM, Dimension, flange_face,
                    infer_dimensions, load_sidecar, merge_with_sidecar)
+from .flow import FlowArrow, derive_flow_arrows
 from .jacket import (draw_jacket_underlay, jacket_olet_dimensions,
                      load_jacket_document)
 from .model import Component, PcfDocument, Point
@@ -258,6 +259,7 @@ class RenderResult:
     bom: list[BomLine] = field(default_factory=list)
     callouts: list[Callout] = field(default_factory=list)
     continuations: list[Continuation] = field(default_factory=list)
+    flow_arrows: list[FlowArrow] = field(default_factory=list)
     bom_truncated: bool = False
     cut_truncated: bool = False
     warnings: list[str] = field(default_factory=list)
@@ -1338,13 +1340,18 @@ def render_pdf(
     flange_bar_mm = max(1.0, options.flange_bar_mm)
     anchors: dict[int, Vec2] = {}
     materials = doc.materials_descriptions()
+    mat_item_codes = doc.materials_item_codes()
     for idx, (comp, _ref) in enumerate(comps):
         try:
+            mat_desc = (
+                materials.get(comp.item_code or "")
+                or materials.get(comp.get("MATERIAL-IDENTIFIER") or "")
+            )
             anchor = _draw_component(canvas, projector, comp, doc,
                                      flange_face_pts, flange_bar_mm,
                                      olet_header_pts, olet_branch_conn,
                                      reducer_runs, planes, flanged_ports,
-                                     materials.get(comp.item_code or ""))
+                                     mat_desc)
         except Exception as exc:  # defensive: a bad record must not kill the sheet
             warnings.append(f"component {idx} ({comp.type}): not drawn ({exc})")
             anchor = None
@@ -1385,6 +1392,11 @@ def render_pdf(
             uci=weld.uci or "",
             spool=weld.spool, notes=weld.notes,
         ))
+
+    # ---- native PCF flow arrows (FLOW-ARROW items & component FLOW attrs) --
+    native_flow_arrows = derive_flow_arrows(doc)
+    if native_flow_arrows:
+        _draw_native_flow_arrows(canvas, projector, native_flow_arrows, comps)
 
     # ---- spool labels + field-weld tags (hybrid mode) ----------------------
     if options.spool_key:
@@ -1492,7 +1504,8 @@ def render_pdf(
         callouts = _draw_callouts(canvas, projector, comps, anchors,
                                   bom_rows, pipe_labels, draw_centre,
                                   every_instance=options.balloon_every_instance,
-                                  weld_dots=weld_dots)
+                                  weld_dots=weld_dots,
+                                  mat_item_codes=mat_item_codes)
 
     if canvas.crowded_callouts:
         items = ", ".join(dict.fromkeys(canvas.crowded_callouts))
@@ -1507,7 +1520,7 @@ def render_pdf(
     if options.add_pipe_supports:
         draw_pipe_support_symbols(canvas, options.sheet_theme, projector, comps,
                                   weld_dots, base_draw_region, seed_key)
-    if options.add_flow_arrows:
+    if options.add_flow_arrows and not native_flow_arrows:
         draw_flow_arrows(canvas, projector, comps, weld_dots, seed_key)
     if options.add_continuations:
         draw_dashed_continuations(canvas, doc, projector, comps, weld_dots,
@@ -1614,6 +1627,7 @@ def render_pdf(
         bom=bom_lines,
         callouts=callouts,
         continuations=drawn_continuations,
+        flow_arrows=native_flow_arrows,
         bom_truncated=bom_truncated,
         cut_truncated=False,  # overflow rows are included on continuation pages
         warnings=warnings,
@@ -3384,6 +3398,123 @@ def _draw_offset_box(canvas: _Canvas, proj: Projector, dim: Dimension,
         applied, prev = applied | {ax}, nxt
 
 
+def _draw_native_flow_arrows(
+    canvas: _Canvas,
+    proj: Projector,
+    flow_arrows: list[FlowArrow],
+    comps: list[tuple[Component, str]],
+) -> None:
+    """Render native PCF flow-direction arrows (FLOW-ARROW & component FLOW).
+
+    Inline pipe flow arrows (``FLOW-ARROW`` information items or ``FLOW`` on a
+    ``PIPE``) are drawn as crisp filled arrowheads centered on the projected
+    pipe centerline (single arrowhead for FLOW 1/2, opposing double arrowheads
+    for FLOW 3). Component-level ``FLOW`` attributes on valves, filters,
+    safety discs, traps, and instruments are drawn as parallel offset arrows
+    beside the component body so they stay clear of the symbol and any
+    spindle/actuator.
+    """
+    pdf = canvas.pdf
+    with pdf.local_context():
+        for fa in flow_arrows:
+            if fa.host_start is not None and fa.host_end is not None:
+                p0 = proj.page(fa.host_start)
+                p1 = proj.page(fa.host_end)
+                axis3 = geometry.sub(fa.host_end, fa.host_start)
+                span3 = geometry.length(axis3)
+                if span3 > 1e-9:
+                    u3 = geometry.scale(axis3, 1.0 / span3)
+                    t = max(0.0, min(1.0, geometry.dot(geometry.sub(fa.point, fa.host_start), u3) / span3))
+                else:
+                    t = 0.5
+                at = (p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t)
+                seg2 = _v2_norm(_v2_sub(p1, p0))
+                if seg2 == (0.0, 0.0):
+                    continue
+                d2 = seg2 if geometry.dot(fa.direction, geometry.normalize(axis3)) >= 0 else _v2_scale(seg2, -1.0)
+            else:
+                at = proj.page(fa.point)
+                step = proj.page(geometry.add(fa.point, fa.direction))
+                d2 = _v2_norm(_v2_sub(step, at))
+                if d2 == (0.0, 0.0):
+                    continue
+
+            perp = _v2_perp(d2)
+
+            if fa.inline:
+                w_half = 1.1
+                if fa.mode == 3:
+                    # Bi-directional: opposing double arrowheads on the pipe centerline.
+                    for sgn in (1.0, -1.0):
+                        dx, dy = d2[0] * sgn, d2[1] * sgn
+                        tip = (at[0] + dx * 2.5, at[1] + dy * 2.5)
+                        base = (at[0] + dx * 0.4, at[1] + dy * 0.4)
+                        tri = [
+                            tip,
+                            (base[0] + perp[0] * w_half, base[1] + perp[1] * w_half),
+                            (base[0] - perp[0] * w_half, base[1] - perp[1] * w_half),
+                        ]
+                        pdf.set_line_width(0.2 * canvas.line_weight_scale)
+                        pdf.polygon(tri, style="DF")
+                    canvas.label_boxes.append((at[0] - 2.6, at[1] - 2.6, 5.2, 5.2))
+                else:
+                    tip = (at[0] + d2[0] * 1.9, at[1] + d2[1] * 1.9)
+                    base = (at[0] - d2[0] * 1.7, at[1] - d2[1] * 1.7)
+                    tri = [
+                        tip,
+                        (base[0] + perp[0] * w_half, base[1] + perp[1] * w_half),
+                        (base[0] - perp[0] * w_half, base[1] - perp[1] * w_half),
+                    ]
+                    pdf.set_line_width(0.2 * canvas.line_weight_scale)
+                    pdf.polygon(tri, style="DF")
+                    canvas.label_boxes.append((at[0] - 2.2, at[1] - 2.2, 4.4, 4.4))
+            else:
+                # Component-level FLOW: parallel offset arrow clear of the body
+                # and opposite any valve spindle/operator.
+                side = perp if perp[1] <= 0 else _v2_scale(perp, -1.0)
+                if fa.component_index is not None and 0 <= fa.component_index < len(comps):
+                    comp = comps[fa.component_index][0]
+                    spindle_vec = _FLAT_DIRECTIONS.get(
+                        (comp.get("SPINDLE-DIRECTION") or "").strip().upper()
+                    )
+                    if spindle_vec is not None:
+                        s_idx = next(i for i, n in enumerate(spindle_vec) if n)
+                        spindle_2d = _v2_scale(_axis_screen_dirs(proj)[s_idx], spindle_vec[s_idx])
+                        if side[0] * spindle_2d[0] + side[1] * spindle_2d[1] > 0:
+                            side = _v2_scale(side, -1.0)
+                    elif valve_operator(comp.description, comp.skey) or classify(comp.type) == "VALVE":
+                        # Default valve decorations/stems sit on the upward side (y <= 0),
+                        # so place component flow arrow on the opposite side (y > 0).
+                        side = _v2_scale(side, -1.0)
+
+                centre = _v2_add(at, _v2_scale(side, 3.8))
+                half_len = 3.2 if fa.mode == 3 else 2.8
+                p_back = _v2_sub(centre, _v2_scale(d2, half_len))
+                p_head = _v2_add(centre, _v2_scale(d2, half_len))
+                canvas.line(p_back, p_head, width=0.35, record=False)
+
+                head_len = 2.0
+                head_half = 0.85
+                tips = [(p_head, d2), (p_back, _v2_scale(d2, -1.0))] if fa.mode == 3 else [(p_head, d2)]
+                for tip, hdir in tips:
+                    base = _v2_sub(tip, _v2_scale(hdir, head_len))
+                    hperp = _v2_perp(hdir)
+                    tri = [
+                        tip,
+                        (base[0] + hperp[0] * head_half, base[1] + hperp[1] * head_half),
+                        (base[0] - hperp[0] * head_half, base[1] - hperp[1] * head_half),
+                    ]
+                    pdf.set_line_width(0.18 * canvas.line_weight_scale)
+                    pdf.polygon(tri, style="DF")
+
+                xs = [p_back[0], p_head[0]]
+                ys = [p_back[1], p_head[1]]
+                canvas.label_boxes.append((
+                    min(xs) - 1.0, min(ys) - 1.0,
+                    (max(xs) - min(xs)) + 2.0, (max(ys) - min(ys)) + 2.0,
+                ))
+
+
 def _draw_arrowhead(canvas: _Canvas, tip: Vec2, direction: Vec2) -> None:
     """An arrowhead at ``tip`` whose barbs run back along ``direction``."""
     perp = _v2_perp(direction)
@@ -3416,19 +3547,41 @@ def _bom_class(comp: Component) -> str:
     return classify(comp.type)
 
 
-def _bom_key(comp: Component) -> tuple:
-    return (_bom_class(comp), comp.item_code or "?",
+def _resolved_item_code(comp: Component, mat_item_codes: dict[str, str]) -> str | None:
+    if comp.item_code:
+        return comp.item_code
+    mat_id = comp.get("MATERIAL-IDENTIFIER")
+    if mat_id:
+        return mat_item_codes.get(mat_id, mat_id)
+    return None
+
+
+def _is_excluded_from_bom(comp: Component) -> bool:
+    mat_list = (comp.get("MATERIAL-LIST") or "").strip().upper()
+    if mat_list == "EXCLUDE":
+        return True
+    if comp.has("NOT-ON-MATERIAL-LIST") or comp.has("BOLT-NOT-ON-MATERIAL-LIST"):
+        return True
+    return False
+
+
+def _bom_key(comp: Component, mat_item_codes: dict[str, str] | None = None) -> tuple:
+    item = _resolved_item_code(comp, mat_item_codes or {}) or "?"
+    return (_bom_class(comp), item,
             (comp.description or "").strip().lower())
 
 
 def _build_bom(doc: PcfDocument, comps: list[tuple[Component, str]]) -> dict:
     inch_factor = coord_to_inch_factor(doc.units_coords)
     materials = doc.materials_descriptions()
+    mat_item_codes = doc.materials_item_codes()
     rows: dict[tuple, dict] = {}
     order = 0
     for idx, (comp, _ref) in enumerate(comps):
         cls = _bom_class(comp)
-        if cls in ("CONNECTION", "MESSAGE", "GAP", "WELD"):
+        if cls in ("CONNECTION", "MESSAGE", "GAP", "WELD", "FLOW_ARROW"):
+            continue
+        if _is_excluded_from_bom(comp):
             continue
         if (is_weld_coupling(comp.type, comp.description, comp.skey)
                 and len(comp.end_points) >= 2
@@ -3437,18 +3590,23 @@ def _build_bom(doc: PcfDocument, comps: list[tuple[Component, str]]) -> dict:
             continue  # welds are counted in the weld table, not the BOM
         # Resolved the same way the row's own description is, below: plenty of
         # exports name the part only in the MATERIALS table.
-        desc = comp.description or materials.get(comp.item_code or "", "")
+        item_code = _resolved_item_code(comp, mat_item_codes)
+        mat_id = comp.get("MATERIAL-IDENTIFIER")
+        desc = (
+            comp.description
+            or materials.get(item_code or "", "")
+            or materials.get(mat_id or "", "")
+        )
         if is_annotation_symbol(comp.type, desc, comp.skey):
             continue  # a slope arrow is a drawing mark, not material
-        key = _bom_key(comp)
+        key = _bom_key(comp, mat_item_codes)
         row = rows.get(key)
         if row is None:
             bore = comp.bore
             nps = format_nps(bore_to_nps(bore, doc.units_bore)) if bore else ""
-            description = comp.description or materials.get(comp.item_code or "", "") \
-                or comp.type
+            description = desc or comp.type
             row = rows[key] = {
-                "order": order, "item": comp.item_code or "?",
+                "order": order, "item": item_code or "?",
                 "description": description, "nps": nps, "class": cls,
                 "qty": 0, "length_in": 0.0, "weight": 0.0,
                 "_callout_ids": set(), "_ucis": set(),
@@ -3587,7 +3745,8 @@ def _draw_callout_box(canvas: _Canvas, anchor: Vec2, label: str,
 def _draw_callouts(canvas: _Canvas, proj: Projector, comps, anchors, bom_rows,
                    pipe_labels: dict[int, str], draw_centre,
                    every_instance: bool = True,
-                   weld_dots: list[Vec2] | None = None) -> list[Callout]:
+                   weld_dots: list[Vec2] | None = None,
+                   mat_item_codes: dict[str, str] | None = None) -> list[Callout]:
     """Draw component callouts -- one style for materials and cut pieces.
 
     Pipe pieces carry their cut-list name (e.g. "2A") and everything else its
@@ -3636,7 +3795,7 @@ def _draw_callouts(canvas: _Canvas, proj: Projector, comps, anchors, bom_rows,
     for idx, (comp, _ref) in enumerate(comps):
         if idx not in anchors or classify(comp.type) == "PIPE":
             continue
-        key = _bom_key(comp)
+        key = _bom_key(comp, mat_item_codes)
         row = bom_rows.get(key)
         if row is None:
             continue

@@ -26,11 +26,16 @@ POINT_KEYS = (
 )
 _PORT_POINT_RE = re.compile(r"^PORT-POINT\d*$", re.IGNORECASE)
 
-# END-POINT trailing connection-type codes (PCF Reference Guide V13).
-CONNECTION_TYPES = {"BW", "CP", "FL", "PL", "SC", "SW", "LN", "MP", "LC", "LR"}
+# END-POINT trailing connection-type codes (PCF Reference Guide V13/V15).
+CONNECTION_TYPES = {
+    "BW", "CP", "FL", "PL", "SC", "SW", "LN", "MP", "LC", "LR",
+    "PF", "CL", "GL", "FA",
+}
 
-# Record keywords that start a pseudo-component inside a pipeline (they may
-# legally appear at column 1 and carry indented CO-ORDS children).
+# Record keywords that start a non-physical connection, termination, or
+# information item inside a pipeline (V15 §13, §15, §17). They appear at
+# column 1 and carry indented CO-ORDS/attribute children, and must never
+# enter the BOM, cut list, or weld derivation.
 CONNECTION_RECORD_PREFIXES = (
     "END-CONNECTION-",
     "END-POSITION-",
@@ -38,6 +43,23 @@ CONNECTION_RECORD_PREFIXES = (
     "NOZZLE",
     "MESSAGE",
     "TML",
+    "FLOW-ARROW",
+    "INSULATION-SYMBOL",
+    "FLOOR-SYMBOL",
+    "WALL-SYMBOL",
+    "LOCATION-POINT",
+    "PIPE-BREAK",
+    "BIP-IDENTIFIER",
+    "INDUCTION-START",
+    "INDUCTION-END",
+    "ISO-SPLIT-POINT",
+    "SPOOL-IDENTIFIER",
+    "SYSTEM-SPLIT",
+    "BYPASS-CLOSURE-POINT",
+    "REFERENCE-DIMENSION",
+    "REFERENCE-POINT-LOCATION",
+    "REFERENCED-ITEM",
+    "JACKET-COMPONENTS",
 )
 
 
@@ -257,6 +279,17 @@ class Component:
             return None
 
     @property
+    def flow(self) -> int | None:
+        """PCF FLOW attribute: 1 (EP1->EP2), 2 (EP2->EP1), 3 (bidirectional)."""
+        raw = self.get("FLOW")
+        if raw is None:
+            return None
+        tokens = raw.strip().split()
+        if tokens and tokens[0] in ("1", "2", "3"):
+            return int(tokens[0])
+        return None
+
+    @property
     def bore(self) -> float | None:
         """Largest bore found on any keypoint (main-run size)."""
         bores = [p.bore for p in self.all_points() if p.bore is not None]
@@ -346,9 +379,14 @@ class PcfDocument:
         return [c for p in self.pipelines for c in p.real_components()]
 
     def materials_descriptions(self) -> dict[str, str]:
-        """Map ITEM-CODE (or MATERIAL-IDENTIFIER) -> DESCRIPTION."""
+        """Map ITEM-CODE and MATERIAL-IDENTIFIER -> DESCRIPTION.
+
+        Supports both legacy ``ITEM-CODE`` blocks and V15 best-practice
+        ``MATERIAL-IDENTIFIER`` blocks containing an indented ``ITEM-CODE``
+        and ``DESCRIPTION``.
+        """
         out: dict[str, str] = {}
-        current: str | None = None
+        current_keys: list[str] = []
         for raw in self.materials_lines:
             stripped = raw.strip()
             if not stripped:
@@ -356,9 +394,43 @@ class PcfDocument:
             tokens = stripped.split(None, 1)
             key = tokens[0].upper()
             value = tokens[1].strip() if len(tokens) > 1 else ""
-            if key in ("ITEM-CODE", "MATERIAL-IDENTIFIER"):
-                current = value
-                out.setdefault(current, "")
-            elif key == "DESCRIPTION" and current is not None:
-                out[current] = value
+            if key == "MATERIALS":
+                current_keys = []
+                continue
+            is_indented = raw.startswith((" ", "\t"))
+            if key == "MATERIAL-IDENTIFIER":
+                current_keys = [value]
+                out.setdefault(value, "")
+            elif key == "ITEM-CODE":
+                if is_indented and current_keys:
+                    if value not in current_keys:
+                        current_keys.append(value)
+                else:
+                    current_keys = [value]
+                out.setdefault(value, "")
+            elif key == "DESCRIPTION" and current_keys:
+                for k in current_keys:
+                    out[k] = value
+        return out
+
+    def materials_item_codes(self) -> dict[str, str]:
+        """Map MATERIAL-IDENTIFIER -> ITEM-CODE from the MATERIALS section."""
+        out: dict[str, str] = {}
+        current_mat_id: str | None = None
+        for raw in self.materials_lines:
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            tokens = stripped.split(None, 1)
+            key = tokens[0].upper()
+            value = tokens[1].strip() if len(tokens) > 1 else ""
+            if key == "MATERIALS":
+                current_mat_id = None
+            elif key == "MATERIAL-IDENTIFIER":
+                current_mat_id = value
+            elif key == "ITEM-CODE" and current_mat_id is not None:
+                if raw.startswith((" ", "\t")):
+                    out[current_mat_id] = value
+                else:
+                    current_mat_id = None
         return out

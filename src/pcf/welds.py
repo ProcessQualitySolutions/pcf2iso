@@ -73,10 +73,10 @@ class Weld:
         return (self.x, self.y, self.z)
 
 
-_FIELD_FIT_KEYS = {"WF", "WFD", "WFT", "WFST", "WOF", "WOFT"}
-_FIELD_KEYS = {"WS", "WSD", "WST", "WSCP", "WSSP", "WSST"}
-_SHOP_KEYS = {"WW", "WWD", "WWCP"}
-_OFFSHORE_KEYS = {"WO", "WOD", "WOT", "WOCP", "WOST", "WOF", "WOFT"}
+_FIELD_FIT_KEYS = {"WF", "WFD", "WFT", "WFST", "WMF", "WMFT", "WOF", "WOFD", "WOFT"}
+_FIELD_KEYS = {"WS", "WSD", "WST", "WSCP", "WSSP", "WSSR", "WSST", "WVST", "WMS", "WMSD"}
+_SHOP_KEYS = {"WW", "WWA", "WWD", "WWCP", "WWJ", "WM", "WMD", "WMT"}
+_OFFSHORE_KEYS = {"WO", "WOD", "WOT", "WOCP", "WOSR", "WOST", "WOF", "WOFD", "WOFT", "WMO", "WMOD"}
 
 
 def _weld_category(comp: Component) -> tuple[str, str]:
@@ -92,6 +92,7 @@ def _weld_category(comp: Component) -> tuple[str, str]:
     category = (comp.get("CATEGORY") or "").strip().upper()
     desc = (comp.description or "").lower()
     offshore = (key in _OFFSHORE_KEYS or category == "OFFSHORE"
+                or comp.has("OFFSHORE-ITEM")
                 or bool(re.search(r"\boffshore\b", desc)))
     notes = "Offshore Weld" if offshore else ""
     if key in _FIELD_FIT_KEYS:
@@ -102,7 +103,7 @@ def _weld_category(comp: Component) -> tuple[str, str]:
         return "SW", notes
     if re.search(r"\bfield[ -]+fit\b", desc) and category != "FABRICATION":
         return "FFW", notes
-    if category == "ERECTION":
+    if category == "ERECTION" or comp.has("ERECTION-ITEM"):
         return "FW", notes
     if category == "FABRICATION":
         return "SW", notes
@@ -237,6 +238,20 @@ def derive_welds(
 
     graph = geometry.ConnectivityGraph(comps, tolerance)
 
+    # Pre-collect explicit WELD positions so set-on attachments (OLET /
+    # TEE-SET-ON) that already carry an explicit associated WELD at their
+    # CENTRE-POINT (PCF Reference Guide V13/V15 §Olets / §Welds) are not
+    # double-counted.
+    explicit_weld_pts: list[tuple[float, float, float]] = []
+    for comp in comps:
+        if classify(comp.type) == "WELD":
+            eps = comp.end_points
+            if eps:
+                pos = geometry.midpoint(eps[0].xyz, eps[-1].xyz) if len(eps) > 1 else eps[0].xyz
+                explicit_weld_pts.append(pos)
+            elif comp.co_ords:
+                explicit_weld_pts.append(comp.co_ords[0].xyz)
+
     raw: list[tuple[tuple, dict]] = []  # (sort_key, weld kwargs)
 
     last_skey: str | None = None
@@ -304,6 +319,8 @@ def derive_welds(
 
         if ctype == "OLET" and comp.centre_points:
             centre = comp.centre_points[0]
+            if any(geometry.dist(centre.xyz, wp) <= tolerance for wp in explicit_weld_pts):
+                continue
             branch_bore = comp.branch1_points[0].bore if comp.branch1_points else comp.bore
             raw.append(((idx, 0), dict(
                 label="SW", joint="FW", source="set-on",
