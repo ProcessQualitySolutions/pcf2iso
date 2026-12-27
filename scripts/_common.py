@@ -183,6 +183,11 @@ def add_render_style_flags(parser: argparse.ArgumentParser) -> None:
     sim.add_argument("--add-insulation", dest="add_insulation", action="store_true", default=None,
                      help=argparse.SUPPRESS)
 
+    sim.add_argument("--sim-offset-triangles", dest="add_offset_triangles", action="store_true", default=None,
+                     help="add synthetic diagonally hatched 45-deg offset triangles alongside pipe runs")
+    sim.add_argument("--add-offset-triangles", dest="add_offset_triangles", action="store_true", default=None,
+                     help=argparse.SUPPRESS)
+
     sim.add_argument("--sim-clutter", dest="add_clutter", action="store_true", default=None,
                      help="add synthetic pipe-support, continuation, and revision callout annotations")
     sim.add_argument("--add-clutter", dest="add_clutter", action="store_true", default=None,
@@ -229,7 +234,7 @@ def render_style_overrides(args: argparse.Namespace) -> dict:
             "group_cuts_by_length", "sheet_theme", "bom_side", "ink_color",
             "color_cad_layers", "weld_mark_style", "add_clutter",
             "add_pipe_supports", "add_flow_arrows", "add_continuations",
-            "add_insulation", "heavy_dim_arrows", "blank_bom",
+            "add_insulation", "add_offset_triangles", "heavy_dim_arrows", "blank_bom",
             "add_distractors", "add_redlines",
             "show_iso_grid", "hide_weld_symbols",
             "spool_scale", "spool_offset_x", "spool_offset_y")

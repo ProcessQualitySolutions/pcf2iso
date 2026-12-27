@@ -107,6 +107,8 @@ def test_v4_opt_in_flags_preserve_weld_count(tmp_path: Path) -> None:
             add_flow_arrows=True,
             add_continuations=True,
             add_insulation=True,
+            add_offset_triangles=True,
+            add_distractors=True,
             heavy_dim_arrows=True,
             blank_bom=True,
             show_weld_summary=False,

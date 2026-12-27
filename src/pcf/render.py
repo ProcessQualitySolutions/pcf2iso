@@ -75,11 +75,11 @@ from .themes import (BOM_SIDES, INK_COLORS, SHEET_THEMES, WELD_MARK_STYLES,
                      apply_spool_viewport, draw_cad_clutter, draw_cad_redlines,
                      draw_cyan_iso_pad_background, draw_dashed_continuations,
                      draw_flow_arrows, draw_hard_distractors,
-                     draw_insulation_envelope, draw_pipe_support_symbols,
-                     draw_stacked_dim_chains, draw_styled_weld_symbol,
-                     draw_themed_bom_panel, draw_themed_border,
-                     draw_themed_north_arrow, draw_themed_title_block, ink_rgb,
-                     theme_layout_regions)
+                     draw_insulation_envelope, draw_offset_triangles,
+                     draw_pipe_support_symbols, draw_stacked_dim_chains,
+                     draw_styled_weld_symbol, draw_themed_bom_panel,
+                     draw_themed_border, draw_themed_north_arrow,
+                     draw_themed_title_block, ink_rgb, theme_layout_regions)
 from .units import bore_to_nps, coord_to_inch_factor, format_feet_inches, format_nps
 from .welds import (GAP_COUPLING_MAX_INCHES, Weld, component_spools,
                     derive_welds)
@@ -193,6 +193,7 @@ class RenderOptions:
     add_flow_arrows: bool = False    # non-weld solid-black inline flow-direction arrows on pipe runs
     add_continuations: bool = False  # non-weld dashed continuation stubs + elbows + break squiggles
     add_insulation: bool = False     # parallel dashed insulation envelope lines straddling pipe runs
+    add_offset_triangles: bool = False  # solid diagonally hatched 45-deg offset triangles (non-weld)
     heavy_dim_arrows: bool = False   # solid filled dim arrowheads + offset stacked dimension chains
     blank_bom: bool = False          # render empty/blank BOM table (web-redliner style)
     add_distractors: bool = False    # 2D structural detail, inline legend, highlighter, stamp
@@ -1374,6 +1375,7 @@ def render_pdf(
                                         projector, geometry.model_tolerance(doc))
     weld_positions: list[WeldPosition] = []
     weld_dots: list[Vec2] = []
+    pipe_ink = (195, 25, 25) if options.color_cad_layers else base_ink
     for weld in welds:
         frame = outlet_frames.get(weld.number)
         dot = frame[0] if frame and options.not_to_scale else projector.page(weld.xyz)
@@ -1382,7 +1384,8 @@ def render_pdf(
             canvas.weld_boxes.append((dot[0] - 1.2, dot[1] - 1.2, 2.4, 2.4))
             _draw_weld_symbol(canvas, projector, weld, dot,
                               outlet_axes=frame[1:] if frame else None,
-                              style=options.weld_mark_style)
+                              style=options.weld_mark_style,
+                              ink=pipe_ink)
         nps = format_nps(bore_to_nps(weld.bore, doc.units_bore)) if weld.bore else "?"
         weld_positions.append(WeldPosition(
             number=weld.number, label=weld.label, joint=weld.joint, nps=nps,
@@ -1526,6 +1529,9 @@ def render_pdf(
     if options.add_continuations:
         draw_dashed_continuations(canvas, doc, projector, comps, weld_dots,
                                   base_draw_region, seed_key)
+    if options.add_offset_triangles:
+        draw_offset_triangles(canvas, projector, comps, weld_dots,
+                              base_draw_region, seed_key)
     if options.heavy_dim_arrows:
         draw_stacked_dim_chains(canvas, projector, comps, weld_dots,
                                 base_draw_region, seed_key)
@@ -3317,7 +3323,8 @@ _SW_ARM_MM = 1.3        # along the run: the socket depth
 
 def _draw_weld_symbol(canvas: _Canvas, proj: Projector, weld: Weld,
                       dot: Vec2, *, outlet_axes: tuple[Vec2, Vec2] | None = None,
-                      style: str = "default") -> None:
+                      style: str = "default",
+                      ink: tuple[int, int, int] = (0, 0, 0)) -> None:
     """The symbol for one weld, chosen by joint type and optional mark style.
 
     A butt weld is a filled dot -- the whole joint is the circumference, and
@@ -3342,7 +3349,7 @@ def _draw_weld_symbol(canvas: _Canvas, proj: Projector, weld: Weld,
             if cand != (0.0, 0.0):
                 along = cand
                 across = _iso_cross_dir(proj, along)
-        if draw_styled_weld_symbol(canvas, style, proj, weld, dot, along, across):
+        if draw_styled_weld_symbol(canvas, style, proj, weld, dot, along, across, ink=ink):
             return
 
     if weld.joint != "SW" or (weld.insert_toward is None and outlet_axes is None):
