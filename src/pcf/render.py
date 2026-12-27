@@ -70,10 +70,12 @@ from .model import Component, PcfDocument, Point
 from .skeys import (classify, filter_symbol, is_annotation_symbol, is_blind_flange,
                     is_instrument_valve, is_slip_on_flange, is_weld_coupling,
                     looks_like_flange, valve_operator, valve_subtype)
-from .themes import (SHEET_THEMES, WELD_MARK_STYLES, apply_spool_viewport,
-                     draw_cad_clutter, draw_cad_redlines, draw_styled_weld_symbol,
+from .themes import (BOM_SIDES, INK_COLORS, SHEET_THEMES, WELD_MARK_STYLES,
+                     apply_spool_viewport, draw_cad_clutter, draw_cad_redlines,
+                     draw_cyan_iso_pad_background, draw_hard_distractors,
+                     draw_pipe_support_symbols, draw_styled_weld_symbol,
                      draw_themed_bom_panel, draw_themed_border,
-                     draw_themed_north_arrow, draw_themed_title_block,
+                     draw_themed_north_arrow, draw_themed_title_block, ink_rgb,
                      theme_layout_regions)
 from .units import bore_to_nps, coord_to_inch_factor, format_feet_inches, format_nps
 from .welds import (GAP_COUPLING_MAX_INCHES, Weld, component_spools,
@@ -178,9 +180,14 @@ class RenderOptions:
     rev_desc: str = ""
     rev_rows: list[str] = field(default_factory=list)
     # Opt-in styling themes & annotation flags (default = classic unchanged UX)
-    sheet_theme: str = "classic"     # classic | isogen | refinery_ta | euro_grid
-    weld_mark_style: str = "default" # default | small_dot | tick | square
+    sheet_theme: str = "classic"     # classic | isogen | refinery_ta | euro_grid | simplified_redliner | hand_drawn_grid
+    bom_side: str = "right"          # right | left
+    ink_color: str = "black"         # black | red | crimson
+    color_cad_layers: bool = False   # red piping + teal dims + black BOM/annotations
+    weld_mark_style: str = "default" # default | small_dot | tick | square | x_mark
     add_clutter: bool = False        # realistic hanger/support/continuation callouts
+    add_pipe_supports: bool = False  # non-weld hanger/clamp symbols ON straight runs
+    add_distractors: bool = False    # 2D structural detail, inline legend, highlighter, stamp
     add_redlines: bool = False       # optional engineering RFI redline callouts
     spool_scale: float = 1.0         # viewport zoom (0.50-1.05; 1.0 = default)
     spool_offset_x: float = 0.0      # viewport shift (-0.25..0.25)
@@ -1214,6 +1221,10 @@ def render_pdf(
         raise ValueError("dimension font scale must be between 0.8 and 1.25")
     if options.sheet_theme not in SHEET_THEMES:
         raise ValueError(f"sheet theme must be one of {SHEET_THEMES}")
+    if options.bom_side not in BOM_SIDES:
+        raise ValueError(f"bom side must be one of {BOM_SIDES}")
+    if options.ink_color not in INK_COLORS:
+        raise ValueError(f"ink color must be one of {tuple(INK_COLORS)}")
     if options.weld_mark_style not in WELD_MARK_STYLES:
         raise ValueError(f"weld mark style must be one of {WELD_MARK_STYLES}")
     if options.dimension_style not in ("auto", "leader"):
@@ -1235,8 +1246,8 @@ def render_pdf(
     pdf.set_draw_color(0, 0, 0)
 
     # ---- layout regions -------------------------------------------------
-    border, bom_w, title_h, base_draw_region = theme_layout_regions(
-        options.sheet_theme, page_w, page_h, options.show_bom
+    border, bom_w, title_h, base_draw_region, bom_x = theme_layout_regions(
+        options.sheet_theme, page_w, page_h, options.show_bom, bom_side=options.bom_side
     )
     draw_region = apply_spool_viewport(
         base_draw_region, options.spool_scale, options.spool_offset_x, options.spool_offset_y
@@ -1278,9 +1289,22 @@ def render_pdf(
     draw_centre = (draw_region[0] + draw_region[2] / 2,
                    draw_region[1] + draw_region[3] / 2)
 
-    # ---- optional isometric paper grid (benchmark/training only) ----------
-    if options.show_iso_grid:
+    # ---- optional isometric paper grid / cyan sketch pad ------------------
+    if options.sheet_theme == "hand_drawn_grid":
+        draw_cyan_iso_pad_background(canvas, page_w, page_h)
+    elif options.show_iso_grid:
         _draw_iso_grid(canvas, draw_region)
+
+    # Apply piping ink color for simplified_redliner or multi-color CAD layers
+    base_ink = ink_rgb(options.ink_color)
+    if options.color_cad_layers:
+        pdf.set_draw_color(195, 25, 25)
+        pdf.set_fill_color(195, 25, 25)
+        pdf.set_text_color(195, 25, 25)
+    elif base_ink != (0, 0, 0):
+        pdf.set_draw_color(*base_ink)
+        pdf.set_fill_color(*base_ink)
+        pdf.set_text_color(*base_ink)
 
     # ---- optional jacketed piping underlay (drawn under core piping) ------
     jdoc: PcfDocument | None = None
@@ -1393,6 +1417,9 @@ def render_pdf(
                 "joint")
 
     # ---- dimensions --------------------------------------------------------
+    if options.color_cad_layers:
+        pdf.set_draw_color(15, 115, 145)
+        pdf.set_text_color(15, 115, 145)
     dimensions: list[Dimension] = []
     if options.show_dimensions:
         dimensions = infer_dimensions(doc)
@@ -1424,6 +1451,10 @@ def render_pdf(
     canvas.segments.extend(canvas.dim_extensions)
 
     # ---- callouts -----------------------------------------------------------
+    if options.color_cad_layers:
+        pdf.set_draw_color(0, 0, 0)
+        pdf.set_fill_color(0, 0, 0)
+        pdf.set_text_color(0, 0, 0)
     bom_rows = _build_bom(doc, comps)
     if jdoc is not None and jcomps:
         _append_jacket_bom(bom_rows, jdoc, jcomps)
@@ -1453,15 +1484,30 @@ def render_pdf(
         warnings.append(f"{len(canvas.crowded_callouts)} boxed callout(s) could not avoid "
                         f"adjacent marks ({items}); review at print size or split the sheet")
 
-    # ---- optional CAD clutter & engineering redlines (collision-aware) ----
+    # ---- optional CAD clutter, pipe supports, distractors & redlines ------
     seed_key = options.drawing_no or (doc.pipelines[0].reference if doc.pipelines else "iso")
+    bom_rect = (
+        (bom_x, border + 2, bom_w - 2, page_h - 2 * border - title_h - 4)
+        if options.show_bom and bom_w > 0 else None
+    )
+    if options.add_pipe_supports:
+        draw_pipe_support_symbols(canvas, options.sheet_theme, projector, comps,
+                                  weld_dots, base_draw_region, seed_key)
     if options.add_clutter:
         draw_cad_clutter(canvas, options.sheet_theme, base_draw_region,
                          anchors, weld_dots, welds, seed_key)
+    if options.add_distractors:
+        draw_hard_distractors(canvas, base_draw_region, bom_rect, weld_dots, seed_key)
     if options.add_redlines:
         draw_cad_redlines(canvas, base_draw_region, weld_dots, seed_key)
 
     # ---- furniture ----------------------------------------------------------
+    if base_ink != (0, 0, 0) and options.sheet_theme == "simplified_redliner":
+        pdf.set_draw_color(*base_ink)
+        pdf.set_text_color(*base_ink)
+    else:
+        pdf.set_draw_color(0, 0, 0)
+        pdf.set_text_color(0, 0, 0)
     if options.sheet_theme == "classic":
         _draw_border(canvas, page_w, page_h, border)
         _draw_north_arrow(canvas, projector, (base_draw_region[0] + 8, base_draw_region[1] + 10))
@@ -1470,18 +1516,18 @@ def render_pdf(
         draw_themed_north_arrow(canvas, options.sheet_theme, projector,
                                 (base_draw_region[0] + 8, base_draw_region[1] + 10))
     bom_truncated, remaining_cuts = False, []
-    if options.show_bom:
+    if options.show_bom or options.sheet_theme == "hand_drawn_grid":
         if options.sheet_theme == "classic":
             bom_truncated, remaining_cuts = _draw_bom_panel(
                 canvas, bom_rows, cut_rows, welds, doc,
-                x=page_w - border - bom_w, y=border + 2,
+                x=bom_x, y=border + 2,
                 w=bom_w - 2, h=page_h - 2 * border - title_h - 4,
                 show_cut_table=options.show_cut_table,
                 show_weld_summary=options.show_weld_summary, grouped_cuts=grouped)
         else:
             bom_truncated = draw_themed_bom_panel(
                 canvas, options.sheet_theme, bom_rows, welds, doc,
-                x=page_w - border - bom_w, y=border + 2,
+                x=bom_x, y=border + 2,
                 w=bom_w - 2, h=page_h - 2 * border - title_h - 4,
                 show_weld_summary=options.show_weld_summary,
                 seed_text=seed_key,

@@ -14,7 +14,10 @@ DEMO_PCF = REPO / "examples" / "simple_spool" / "demo_spool.pcf"
 RENDER_ISO = REPO / "scripts" / "render_iso.py"
 
 
-@pytest.mark.parametrize("theme", ["classic", "isogen", "refinery_ta", "euro_grid"])
+@pytest.mark.parametrize("theme", [
+    "classic", "isogen", "refinery_ta", "euro_grid",
+    "simplified_redliner", "hand_drawn_grid",
+])
 def test_sheet_themes_render_and_capture_welds(tmp_path: Path, theme: str) -> None:
     doc = parse_document(DEMO_PCF.read_text(encoding="utf-8"), source_path=str(DEMO_PCF))
     out = tmp_path / f"demo_{theme}.pdf"
@@ -23,9 +26,14 @@ def test_sheet_themes_render_and_capture_welds(tmp_path: Path, theme: str) -> No
         out,
         RenderOptions(
             sheet_theme=theme,
+            bom_side="left" if theme == "isogen" else "right",
+            ink_color="red" if theme == "simplified_redliner" else "black",
+            color_cad_layers=(theme == "refinery_ta"),
             show_weld_summary=(theme == "classic"),
             show_cut_table=(theme == "classic"),
             add_clutter=(theme != "classic"),
+            add_pipe_supports=(theme in ("euro_grid", "isogen")),
+            add_distractors=(theme == "euro_grid"),
             add_redlines=(theme == "refinery_ta"),
             line_weight_scale=0.70 if theme == "euro_grid" else 1.0,
         ),
@@ -37,7 +45,7 @@ def test_sheet_themes_render_and_capture_welds(tmp_path: Path, theme: str) -> No
         assert 0.0 < w.y_mm < res.page_height_mm
 
 
-@pytest.mark.parametrize("style", ["default", "small_dot", "tick", "square"])
+@pytest.mark.parametrize("style", ["default", "small_dot", "tick", "square", "x_mark"])
 def test_weld_mark_styles(tmp_path: Path, style: str) -> None:
     doc = parse_document(DEMO_PCF.read_text(encoding="utf-8"), source_path=str(DEMO_PCF))
     out = tmp_path / f"style_{style}.pdf"

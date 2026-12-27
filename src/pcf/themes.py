@@ -30,8 +30,21 @@ from typing import Any
 
 from .units import format_feet_inches
 
-SHEET_THEMES: tuple[str, ...] = ("classic", "isogen", "refinery_ta", "euro_grid")
-WELD_MARK_STYLES: tuple[str, ...] = ("default", "small_dot", "tick", "square")
+SHEET_THEMES: tuple[str, ...] = (
+    "classic", "isogen", "refinery_ta", "euro_grid",
+    "simplified_redliner", "hand_drawn_grid",
+)
+WELD_MARK_STYLES: tuple[str, ...] = ("default", "small_dot", "tick", "square", "x_mark")
+BOM_SIDES: tuple[str, ...] = ("right", "left")
+INK_COLORS: dict[str, tuple[int, int, int]] = {
+    "black": (0, 0, 0),
+    "red": (205, 20, 20),
+    "crimson": (165, 18, 35),
+}
+
+
+def ink_rgb(ink_color: str) -> tuple[int, int, int]:
+    return INK_COLORS.get(str(ink_color or "black").lower(), (0, 0, 0))
 
 
 def _rng_for(seed_text: str) -> random.Random:
@@ -58,55 +71,133 @@ def theme_layout_regions(
     page_w: float,
     page_h: float,
     show_bom: bool,
-) -> tuple[float, float, float, tuple[float, float, float, float]]:
-    """Return ``(border, bom_w, title_h, draw_region)`` for the requested theme."""
+    bom_side: str = "right",
+) -> tuple[float, float, float, tuple[float, float, float, float], float]:
+    """Return ``(border, bom_w, title_h, draw_region, bom_x)`` for the requested theme."""
+    if theme == "hand_drawn_grid":
+        border = 4.0
+        pad_hdr_w = page_w * 0.11  # right vertical pad header strip
+        left_margin_notes = page_w * 0.14  # left margin handwritten takeoff
+        title_h = 0.0
+        draw_region = (
+            border + left_margin_notes,
+            border + 6.0,
+            page_w - 2 * border - pad_hdr_w - left_margin_notes - 4.0,
+            page_h - 2 * border - 12.0,
+        )
+        return border, pad_hdr_w, title_h, draw_region, page_w - border - pad_hdr_w
+
+    if theme == "simplified_redliner":
+        border = 6.0
+        bom_w = page_w * 0.27 if show_bom else 0.0
+        title_h = page_h * 0.15
+        if bom_side == "left" and bom_w > 0:
+            bom_x = border + 2.0
+            draw_x = border + bom_w + 4.0
+        else:
+            bom_x = page_w - border - bom_w
+            draw_x = border + 3.0
+        draw_region = (
+            draw_x,
+            border + 3.0,
+            page_w - 2 * border - bom_w - 6.0,
+            page_h - 2 * border - title_h - 6.0,
+        )
+        return border, bom_w, title_h, draw_region, bom_x
+
     if theme == "euro_grid":
         border = 11.0  # room for A-H / 1-12 alphanumeric grid margin
         bom_w = page_w * 0.30 if show_bom else page_w * 0.24
         title_h = page_h * 0.14
+        if bom_side == "left":
+            bom_x = border + 1.0
+            draw_x = border + bom_w + 3.5
+        else:
+            bom_x = page_w - border - bom_w
+            draw_x = border + 2.5
         draw_region = (
-            border + 2.5,
+            draw_x,
             border + 2.5,
             page_w - 2 * border - bom_w - 5.0,
             page_h - 2 * border - title_h - 5.0,
         )
-        return border, bom_w, title_h, draw_region
+        return border, bom_w, title_h, draw_region, bom_x
 
     if theme == "isogen":
         border = 7.0
-        bom_w = page_w * 0.30 if show_bom else 0.0
+        bom_w = page_w * 0.29 if show_bom else 0.0
         title_h = page_h * 0.145
+        if bom_side == "left" and bom_w > 0:
+            bom_x = border + 2.0
+            draw_x = border + bom_w + 4.0
+        else:
+            bom_x = page_w - border - bom_w
+            draw_x = border + 3.0
         draw_region = (
-            border + 3.0,
+            draw_x,
             border + 3.0,
             page_w - 2 * border - bom_w - 6.0,
             page_h - 2 * border - title_h - 8.0,
         )
-        return border, bom_w, title_h, draw_region
+        return border, bom_w, title_h, draw_region, bom_x
 
     if theme == "refinery_ta":
         border = 7.0
         bom_w = page_w * 0.31 if show_bom else 0.0
         title_h = page_h * 0.15
+        if bom_side == "left" and bom_w > 0:
+            bom_x = border + 2.0
+            draw_x = border + bom_w + 4.0
+        else:
+            bom_x = page_w - border - bom_w
+            draw_x = border + 3.0
         draw_region = (
-            border + 3.0,
+            draw_x,
             border + 3.0,
             page_w - 2 * border - bom_w - 6.0,
             page_h - 2 * border - title_h - 6.0,
         )
-        return border, bom_w, title_h, draw_region
+        return border, bom_w, title_h, draw_region, bom_x
 
     # classic (unchanged pcf2iso defaults)
     border = 6.0
     bom_w = page_w * 0.24 if show_bom else 0.0
     title_h = page_h * 0.16
+    if bom_side == "left" and bom_w > 0:
+        bom_x = border + 1.0
+        draw_x = border + bom_w + 3.0
+    else:
+        bom_x = page_w - border - bom_w
+        draw_x = border + 2.0
     draw_region = (
-        border + 2.0,
+        draw_x,
         border + 2.0,
         page_w - 2 * border - bom_w - 4.0,
         page_h - 2 * border - title_h - 4.0,
     )
-    return border, bom_w, title_h, draw_region
+    return border, bom_w, title_h, draw_region, bom_x
+
+
+def draw_cyan_iso_pad_background(canvas: Any, page_w: float, page_h: float) -> None:
+    """Draw a full-page light-cyan 30/60/90 deg isometric sketching pad grid."""
+    pdf = canvas.pdf
+    step = 8.0
+    cos30 = math.cos(math.radians(30.0))
+    sin30 = math.sin(math.radians(30.0))
+    with pdf.local_context():
+        pdf.set_draw_color(178, 224, 238)
+        pdf.set_line_width(0.14)
+        x = step
+        while x < page_w - 24.0:
+            pdf.line(x, 4.0, x, page_h - 4.0)
+            x += step
+        dx = page_w * 1.4
+        dy = dx * (sin30 / cos30)
+        y = -dy
+        while y < page_h + dy:
+            pdf.line(0.0, y, min(page_w - 24.0, dx), y + dy * (min(page_w - 24.0, dx) / dx))
+            pdf.line(0.0, y, min(page_w - 24.0, dx), y - dy * (min(page_w - 24.0, dx) / dx))
+            y += step * 1.1547
 
 
 def apply_spool_viewport(
@@ -181,6 +272,18 @@ def draw_themed_border(canvas: Any, theme: str, page_w: float, page_h: float, bo
         pdf.rect(border, border, page_w - 2 * border, page_h - 2 * border)
         return
 
+    if theme == "hand_drawn_grid":
+        pdf.set_draw_color(120, 140, 150)
+        pdf.set_line_width(0.35)
+        pdf.line(page_w - 42.0, 6.0, page_w - 42.0, page_h - 6.0)
+        pdf.set_draw_color(0, 0, 0)
+        return
+
+    if theme == "simplified_redliner":
+        pdf.set_line_width(0.8)
+        pdf.rect(border, border, page_w - 2 * border, page_h - 2 * border)
+        return
+
     if theme == "isogen":
         pdf.set_line_width(0.45)
         pdf.rect(border, border, page_w - 2 * border, page_h - 2 * border)
@@ -227,6 +330,24 @@ def draw_themed_north_arrow(canvas: Any, theme: str, proj: Any, at: tuple[float,
         ex, ey = sx + dx * 6.5, sy + dy * 6.5
         pdf.set_line_width(0.55)
         pdf.line(sx, sy, ex, ey)
+        return
+
+    if theme == "hand_drawn_grid":
+        sx, sy = at[0], at[1] + 4.0
+        ex, ey = sx + dx * 9.0, sy + dy * 9.0
+        pdf.set_line_width(0.55)
+        pdf.line(sx, sy, ex, ey)
+        pdf.set_font("Helvetica", style="BI", size=11.0)
+        pdf.text(ex + dx * 2.5 - 2.0, ey + dy * 2.5 + 2.0, "N")
+        return
+
+    if theme == "simplified_redliner":
+        sx, sy = at[0] + 2.0, at[1] + 5.0
+        ex, ey = sx + dx * 11.0, sy + dy * 11.0
+        pdf.set_line_width(0.65)
+        pdf.line(sx, sy, ex, ey)
+        pdf.set_font("Helvetica", style="BI", size=13.0)
+        pdf.text(sx - 6.0, sy + 2.0, "N")
         return
 
     if theme == "isogen":
@@ -552,6 +673,67 @@ def draw_themed_bom_panel(
         pdf.set_font("Helvetica", size=4.6)
         pdf.text(x + 1.5, rev_y + 11.2, "REV.: a")
 
+    elif theme == "simplified_redliner":
+        # Compact web-redliner BOM box (sometimes sparse/empty just like real redliner exports!)
+        cursor = y + 2.0
+        pdf.set_line_width(0.45)
+        pdf.rect(x, cursor, w, 5.5)
+        pdf.set_font("Helvetica", style="B", size=7.2)
+        pdf.text(x + 2.5, cursor + 3.9, "BOM")
+        cursor += 5.5
+        pdf.set_line_width(0.3)
+        hdr_h = 4.2
+        pdf.rect(x, cursor, w, hdr_h)
+        pdf.set_font("Helvetica", style="B", size=5.0)
+        c1, c2, c3, c4 = x + 1.5, x + 10.0, x + w - 24.0, x + w - 10.0
+        pdf.text(c1, cursor + 3.0, "No.")
+        pdf.text(c2, cursor + 3.0, "DESCRIPTION")
+        pdf.text(c3, cursor + 3.0, "NPS")
+        pdf.text(c4, cursor + 3.0, "QTY")
+        cursor += hdr_h
+
+        blank_bom = rng.random() < 0.35
+        if blank_bom:
+            pdf.rect(x, cursor, w, 12.0)
+            pdf.set_font("Helvetica", size=5.0)
+            pdf.text(c1, cursor + 4.0, "1")
+        else:
+            row_h = 4.0
+            pdf.set_font("Helvetica", size=4.9)
+            for r in rows[:14]:
+                if cursor + row_h > y + h - 8.0:
+                    break
+                qty = format_feet_inches(r["length_in"]) if r["class"] == "PIPE" else str(r["qty"])
+                pdf.rect(x, cursor, w, row_h)
+                pdf.text(c1, cursor + 2.9, str(r["item"])[:4])
+                pdf.text(c2, cursor + 2.9, _fit(pdf, r["description"].upper(), c3 - c2 - 2.0))
+                pdf.text(c3, cursor + 2.9, str(r["nps"])[:6])
+                pdf.text(c4, cursor + 2.9, qty[:8])
+                cursor += row_h
+
+    elif theme == "hand_drawn_grid":
+        pdf.set_draw_color(90, 105, 115)
+        pdf.set_text_color(70, 80, 90)
+        pdf.set_font("Helvetica", size=6.2)
+        hx = x + 4.0
+        for fi, field_lbl in enumerate(("PROJECT", "PREPARED BY", "JOB", "SHEET         OF", "DATE")):
+            fy = y + 10.0 + fi * 14.0
+            pdf.text(hx, fy, field_lbl)
+            pdf.line(hx, fy + 4.0, x + w - 4.0, fy + 4.0)
+        pdf.set_font("Helvetica", style="B", size=9.0)
+        pdf.text(hx, y + h * 0.55, "ISOMETRIC")
+        pdf.text(hx, y + h * 0.55 + 5.0, "SKETCH PAD")
+        pdf.set_text_color(35, 35, 40)
+        pdf.set_font("Courier", style="BI", size=7.2)
+        ly = y + 22.0
+        for r in rows[:6]:
+            qtxt = f"({r['qty']})" if r["class"] != "PIPE" else format_feet_inches(r["length_in"])
+            pdf.text(8.0, ly, _fit(pdf, f"{qtxt} {r['nps']}\" {r['description']}", 48.0))
+            ly += 7.5
+        fw_cnt = sum(1 for ww in welds if str(getattr(ww, "label", "")).upper() in ("FW", "FFW"))
+        if fw_cnt:
+            pdf.text(8.0, ly + 4.0, f"({fw_cnt}) FW")
+
     # Optional weld summary footer (ONLY if show_weld_summary=True)
     if show_weld_summary and welds:
         counts: dict[str, int] = {}
@@ -587,6 +769,43 @@ def draw_themed_title_block(
     printed_date = options.date or _date.today().strftime("%m/%d/%y")
     unit_no = f"{rng.randint(1, 14):02d}"
     rev_str = str(options.revision or "0")
+
+    if theme == "hand_drawn_grid":
+        return
+
+    if theme == "simplified_redliner":
+        pdf.set_line_width(0.6)
+        pdf.rect(x, y, w, h)
+        stripe_h = 5.0
+        r, g, b = ink_rgb(getattr(options, "ink_color", "red"))
+        pdf.set_fill_color(r, g, b)
+        pdf.rect(x, y, w, stripe_h, style="F")
+        pdf.set_text_color(255, 255, 255)
+        pdf.set_font("Helvetica", style="B", size=6.2)
+        pdf.text(x + 2.5, y + 3.6, "DRAWING INFO")
+        pdf.text(x + w * 0.42, y + 3.6, f"JOB: {options.project or 'SYNTH-JOB'}")
+        pdf.text(x + w * 0.78, y + 3.6, f"DATE: {printed_date}")
+
+        pdf.set_text_color(r, g, b)
+        pdf.set_draw_color(r, g, b)
+        body_y = y + stripe_h
+        c1 = x + w * 0.28
+        c2 = x + w * 0.56
+        c3 = x + w * 0.80
+        pdf.set_line_width(0.3)
+        for cx in (c1, c2, c3):
+            pdf.line(cx, body_y, cx, y + h)
+        pdf.set_font("Helvetica", size=5.0)
+        for ni in range(1, 5):
+            pdf.text(x + 2.0, body_y + ni * 4.5, f"NOTE {ni}:")
+        pdf.text(c1 + 2.0, body_y + 4.5, f"PACKAGE: {options.project or 'PKG-01'}")
+        pdf.text(c1 + 2.0, body_y + 9.5, f"SPEC: {rng.choice(['CS150', 'CS300', 'SS150', 'CS1'])}")
+        pdf.text(c1 + 2.0, body_y + 14.5, "PWHT: NOT REQUIRED")
+        pdf.text(c2 + 2.0, body_y + 4.5, "RT: 5% BW   MT: 0%   PT: 0%")
+        pdf.text(c2 + 2.0, body_y + 9.5, "NDE COMMENTS: PER PROJECT SPEC")
+        pdf.text(c3 + 2.0, body_y + 5.0, f"LINE: {_fit(pdf, pipe_ref, w * 0.18)}")
+        pdf.text(c3 + 2.0, body_y + 11.0, f"SHT: 1   REV: {rev_str}")
+        return
 
     if theme in ("isogen", "refinery_ta"):
         # Full-width refinery engineering strip:
@@ -783,7 +1002,168 @@ def draw_styled_weld_symbol(
         pdf.rect(dot[0] - s, dot[1] - s, 2 * s, 2 * s)
         return True
 
+    if style == "x_mark":
+        s = 1.15
+        pdf.set_line_width(0.42)
+        pdf.line(dot[0] - s, dot[1] - s, dot[0] + s, dot[1] + s)
+        pdf.line(dot[0] - s, dot[1] + s, dot[0] + s, dot[1] - s)
+        return True
+
     return False
+
+
+# ---------------------------------------------------------------------------
+# Non-Weld Pipe Support / Hanger Clamp Symbols ON Straight Runs
+# ---------------------------------------------------------------------------
+
+def draw_pipe_support_symbols(
+    canvas: Any,
+    theme: str,
+    proj: Any,
+    comps: list[tuple[Any, str]],
+    weld_dots: list[tuple[float, float]],
+    draw_region: tuple[float, float, float, float],
+    seed_text: str,
+) -> None:
+    """Draw 2-5 realistic NON-WELD pipe-support / hanger clamps directly on straight pipe runs."""
+    pdf = canvas.pdf
+    rng = _rng_for(f"{seed_text}:{theme}:supports")
+    rx, ry, rw, rh = draw_region
+    candidates: list[tuple[tuple[float, float], tuple[float, float]]] = []
+
+    for comp, _ref in comps:
+        if str(getattr(comp, "type", "")).upper() != "PIPE":
+            continue
+        pts = comp.all_points()
+        if len(pts) < 2:
+            continue
+        p0 = proj.page(pts[0].xyz)
+        p1 = proj.page(pts[-1].xyz)
+        seg_len = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+        if seg_len < 20.0:
+            continue
+        ux, uy = (p1[0] - p0[0]) / seg_len, (p1[1] - p0[1]) / seg_len
+        for frac in (0.33, 0.50, 0.67):
+            mx = p0[0] + (p1[0] - p0[0]) * frac
+            my = p0[1] + (p1[1] - p0[1]) * frac
+            if _far_from_welds((mx, my), weld_dots, min_d=9.5):
+                candidates.append(((mx, my), (-uy, ux)))
+
+    if not candidates:
+        return
+    rng.shuffle(candidates)
+    chosen: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for pt, perp in candidates:
+        if all(math.hypot(pt[0] - c[0][0], pt[1] - c[0][1]) >= 14.0 for c in chosen):
+            chosen.append((pt, perp))
+        if len(chosen) >= rng.randint(2, 5):
+            break
+
+    pdf.set_draw_color(0, 0, 0)
+    pdf.set_text_color(0, 0, 0)
+    for idx, ((mx, my), (px, py)) in enumerate(chosen, start=1):
+        pdf.set_line_width(0.32)
+        if idx % 2 == 1:
+            bar_h = 1.9
+            for off in (-0.8, 0.8):
+                cx = mx + (-py) * off
+                cy = my + px * off
+                pdf.line(cx - px * bar_h, cy - py * bar_h, cx + px * bar_h, cy + py * bar_h)
+        else:
+            tx, ty = mx + px * 4.0, my + py * 4.0
+            pdf.line(mx, my, tx, ty)
+            pdf.line(tx - (-py) * 1.6, ty - px * 1.6, tx + (-py) * 1.6, ty + px * 1.6)
+
+        bx = max(rx + 2.0, min(rx + rw - 8.0, mx + px * 6.5 - 2.2))
+        by = max(ry + 2.0, min(ry + rh - 6.0, my + py * 6.5 - 2.0))
+        if _far_from_welds((bx, by), weld_dots, min_d=8.5):
+            pdf.set_fill_color(255, 255, 255)
+            pdf.rect(bx, by, 4.4, 3.6, style="DF")
+            pdf.set_font("Helvetica", size=4.6)
+            lbl = str(rng.choice(["4", "5", "S4", "S8"]))
+            pdf.text(bx + 0.8, by + 2.6, lbl)
+
+
+# ---------------------------------------------------------------------------
+# Hard-Negative Distractor Layer (2D Structural Detail, Inline Legend, Stamps)
+# ---------------------------------------------------------------------------
+
+def draw_hard_distractors(
+    canvas: Any,
+    draw_region: tuple[float, float, float, float],
+    bom_rect: tuple[float, float, float, float] | None,
+    weld_dots: list[tuple[float, float]],
+    seed_text: str,
+) -> None:
+    """Draw realistic non-GT distractors: 2D structural detail inset, inline symbol legend,
+    translucent yellow highlighter bar, and inked IFC/PE circular stamp.
+    """
+    pdf = canvas.pdf
+    rng = _rng_for(f"{seed_text}:distractors")
+    rx, ry, rw, rh = draw_region
+    pdf.set_draw_color(0, 0, 0)
+    pdf.set_text_color(0, 0, 0)
+
+    leg_w, leg_h = 92.0, 9.5
+    lx, ly = rx + 4.0, ry + rh - leg_h - 1.5
+    if _far_from_welds((lx + leg_w / 2.0, ly + leg_h / 2.0), weld_dots, min_d=18.0):
+        pdf.set_fill_color(255, 255, 255)
+        pdf.set_line_width(0.28)
+        pdf.rect(lx, ly, leg_w, leg_h, style="DF")
+        pdf.set_font("Helvetica", style="B", size=4.8)
+        pdf.text(lx + 2.0, ly + 3.4, "SYMBOL LEGEND:")
+        pdf.set_fill_color(0, 0, 0)
+        pdf.ellipse(lx + 24.0, ly + 5.0, 1.8, 1.8, style="F")
+        pdf.set_font("Helvetica", size=4.6)
+        pdf.text(lx + 27.0, ly + 6.8, "SHOP BUTT WELD")
+        pdf.rect(lx + 50.0, ly + 4.8, 2.0, 2.0)
+        pdf.text(lx + 53.2, ly + 6.8, "FIELD / SW")
+        pdf.line(lx + 72.0, ly + 4.2, lx + 72.0, ly + 7.4)
+        pdf.text(lx + 74.0, ly + 6.8, "FLANGE")
+
+    dw, dh = 46.0, 28.0
+    dx, dy = rx + rw - dw - 4.0, ry + rh - dh - 4.0
+    if _far_from_welds((dx + dw / 2.0, dy + dh / 2.0), weld_dots, min_d=24.0):
+        pdf.set_fill_color(255, 255, 255)
+        pdf.set_line_width(0.35)
+        pdf.rect(dx, dy, dw, dh, style="DF")
+        pdf.set_font("Helvetica", style="B", size=5.2)
+        pdf.text(dx + 2.0, dy + 4.0, "DETAIL 1 - PIPE SUPPORT (NTS)")
+        pdf.set_line_width(0.45)
+        pdf.line(dx + 8.0, dy + 22.0, dx + 38.0, dy + 22.0)
+        pdf.rect(dx + 18.0, dy + 10.0, 10.0, 12.0)
+        pdf.ellipse(dx + 19.5, dy + 6.0, 7.0, 4.0)
+        pdf.set_line_width(0.25)
+        pdf.line(dx + 28.0, dy + 21.0, dx + 34.0, dy + 15.0)
+        pdf.line(dx + 34.0, dy + 15.0, dx + 43.0, dy + 15.0)
+        pdf.line(dx + 36.0, dy + 15.0, dx + 36.0, dy + 13.0)
+        pdf.line(dx + 36.0, dy + 13.0, dx + 38.5, dy + 15.0)
+        pdf.set_font("Helvetica", size=4.2)
+        pdf.text(dx + 34.5, dy + 12.2, '1/4" TYP')
+
+    sx, sy = rx + rw - 16.0, ry + 16.0
+    if _far_from_welds((sx, sy), weld_dots, min_d=18.0):
+        scol = rng.choice([(175, 25, 25), (30, 65, 165)])
+        pdf.set_draw_color(*scol)
+        pdf.set_text_color(*scol)
+        pdf.set_line_width(0.45)
+        pdf.ellipse(sx - 9.5, sy - 9.5, 19.0, 19.0)
+        pdf.set_line_width(0.2)
+        pdf.ellipse(sx - 8.2, sy - 8.2, 16.4, 16.4)
+        pdf.set_font("Helvetica", style="B", size=4.4)
+        pdf.text(sx - 6.8, sy - 1.5, "ISSUED FOR")
+        pdf.text(sx - 7.4, sy + 2.5, "CONSTRUCTION")
+
+    if bom_rect is not None and rng.random() < 0.65:
+        bx, by, bw, bh = bom_rect
+        hy = by + rng.uniform(16.0, min(55.0, max(18.0, bh - 20.0)))
+        with pdf.local_context(fill_opacity=0.28):
+            pdf.set_fill_color(255, 240, 60)
+            pdf.rect(bx + 1.0, hy, bw - 2.0, 3.6, style="F")
+
+    pdf.set_draw_color(0, 0, 0)
+    pdf.set_text_color(0, 0, 0)
+    pdf.set_fill_color(0, 0, 0)
 
 
 # ---------------------------------------------------------------------------

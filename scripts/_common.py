@@ -135,14 +135,24 @@ def add_render_style_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--dimension-style", choices=("auto", "leader"),
                         help="auto (default) or favor leadered dimensions; very short "
                              "spans still use outside arrows")
-    parser.add_argument("--sheet-theme", choices=("classic", "isogen", "refinery_ta", "euro_grid"),
-                        help="sheet layout theme: classic (default), isogen, refinery_ta, or euro_grid")
-    parser.add_argument("--weld-mark-style", choices=("default", "small_dot", "tick", "square"),
-                        help="weld symbol style: default, small_dot, tick, or square")
+    parser.add_argument("--sheet-theme", choices=("classic", "isogen", "refinery_ta", "euro_grid", "simplified_redliner", "hand_drawn_grid"),
+                        help="sheet layout theme: classic (default), isogen, refinery_ta, euro_grid, simplified_redliner, or hand_drawn_grid")
+    parser.add_argument("--bom-side", choices=("right", "left"),
+                        help="BOM panel side: right (default) or left")
+    parser.add_argument("--ink-color", choices=("black", "red", "crimson"),
+                        help="primary drawing ink color: black (default), red, or crimson")
+    parser.add_argument("--color-cad-layers", action="store_true", default=None,
+                        help="multi-color CAD layers (red piping, teal dimensions, black BOM)")
+    parser.add_argument("--weld-mark-style", choices=("default", "small_dot", "tick", "square", "x_mark"),
+                        help="weld symbol style: default, small_dot, tick, square, or x_mark")
     parser.add_argument("--hide-cut-table", action="store_true", default=None,
                         help="omit the cut list table from the BOM panel")
     parser.add_argument("--add-clutter", action="store_true", default=None,
                         help="add synthetic pipe-support, continuation, and revision callout annotations")
+    parser.add_argument("--add-pipe-supports", action="store_true", default=None,
+                        help="add non-weld pipe-support/hanger clamp symbols along straight pipe runs")
+    parser.add_argument("--add-distractors", action="store_true", default=None,
+                        help="add non-weld 2D structural detail, inline legend, highlighter, and IFC stamp")
     parser.add_argument("--add-redlines", action="store_true", default=None,
                         help="add synthetic engineering RFI redline callouts")
     parser.add_argument("--spool-scale", type=float, metavar="FACTOR",
@@ -155,9 +165,10 @@ def add_render_style_flags(parser: argparse.ArgumentParser) -> None:
 
 def render_style_overrides(args: argparse.Namespace) -> dict:
     keys = ("line_weight_scale", "dimension_font_scale", "dimension_style",
-            "group_cuts_by_length", "sheet_theme", "weld_mark_style",
-            "add_clutter", "add_redlines", "spool_scale",
-            "spool_offset_x", "spool_offset_y")
+            "group_cuts_by_length", "sheet_theme", "bom_side", "ink_color",
+            "color_cad_layers", "weld_mark_style", "add_clutter",
+            "add_pipe_supports", "add_distractors", "add_redlines",
+            "spool_scale", "spool_offset_x", "spool_offset_y")
     out = {key: getattr(args, key) for key in keys if getattr(args, key, None) is not None}
     if getattr(args, "hide_cut_table", None):
         out["show_cut_table"] = False
