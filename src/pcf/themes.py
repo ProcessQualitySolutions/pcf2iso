@@ -35,6 +35,7 @@ SHEET_THEMES: tuple[str, ...] = (
     "simplified_redliner", "hand_drawn_grid",
 )
 WELD_MARK_STYLES: tuple[str, ...] = ("default", "small_dot", "tick", "square", "x_mark")
+SW_STYLES: tuple[str, ...] = ("classic", "isogen_cup", "ticks", "dotless")
 BOM_SIDES: tuple[str, ...] = ("right", "left")
 INK_COLORS: dict[str, tuple[int, int, int]] = {
     "black": (0, 0, 0),
@@ -708,7 +709,7 @@ def draw_themed_bom_panel(
         pdf.text(c4, cursor + 3.0, "QTY")
         cursor += hdr_h
 
-        is_blank = blank_bom or (rng.random() < 0.35)
+        is_blank = blank_bom
         if is_blank:
             pdf.rect(x, cursor, w, 12.0)
             pdf.set_font("Helvetica", size=5.0)
@@ -1030,6 +1031,232 @@ def draw_styled_weld_symbol(
     return False
 
 
+def draw_styled_sw_symbol(
+    canvas: Any,
+    sw_style: str,
+    dot: tuple[float, float],
+    along: tuple[float, float],
+    across: tuple[float, float],
+    *,
+    ink: tuple[int, int, int] = (0, 0, 0),
+) -> bool:
+    """Draw an opt-in V6 socket-weld symbol variant (``--sim-sw-style``).
+
+    Returns True when handled (including ``dotless``), False for ``classic``.
+    """
+    if sw_style == "classic":
+        return False
+    if sw_style == "dotless":
+        # Clean bare pipe-to-fitting socket transition with NO weld mark/dot.
+        return True
+
+    pdf = canvas.pdf
+    pdf.set_draw_color(*ink)
+    pdf.set_fill_color(*ink)
+    al_len = math.hypot(along[0], along[1])
+    ux, uy = (along[0] / al_len, along[1] / al_len) if al_len > 1e-6 else (1.0, 0.0)
+    ac_len = math.hypot(across[0], across[1])
+    ax, ay = (across[0] / ac_len, across[1] / ac_len) if ac_len > 1e-6 else (-uy, ux)
+
+    if sw_style == "isogen_cup":
+        # ISOGEN square hub brackets / cup ticks (] [) framing the socket-weld
+        # joint cleanly WITHOUT any filled circular butt-weld dot.
+        gap_half = 0.40
+        spine_half = 1.35
+        arm_len = 0.85
+        for sgn in (-1.0, 1.0):
+            cx = dot[0] + ux * gap_half * sgn
+            cy = dot[1] + uy * gap_half * sgn
+            s_top = (cx + ax * spine_half, cy + ay * spine_half)
+            s_bot = (cx - ax * spine_half, cy - ay * spine_half)
+            arm_top = (s_top[0] + ux * arm_len * sgn, s_top[1] + uy * arm_len * sgn)
+            arm_bot = (s_bot[0] + ux * arm_len * sgn, s_bot[1] + uy * arm_len * sgn)
+            canvas.polyline([arm_top, s_top, s_bot, arm_bot], width=0.38, record=False)
+        return True
+
+    if sw_style == "ticks":
+        # Small refinery / Marathon-style perpendicular cross-tick / x mark
+        # at socket-weld joints WITHOUT any filled dot.
+        px, py = -uy, ux
+        d1x, d1y = ux + px, uy + py
+        d1n = math.hypot(d1x, d1y) or 1.0
+        d1x, d1y = d1x / d1n, d1y / d1n
+        d2x, d2y = ux - px, uy - py
+        d2n = math.hypot(d2x, d2y) or 1.0
+        d2x, d2y = d2x / d2n, d2y / d2n
+        arm = 1.05
+        canvas.line(
+            (dot[0] - d1x * arm, dot[1] - d1y * arm),
+            (dot[0] + d1x * arm, dot[1] + d1y * arm),
+            width=0.38,
+            record=False,
+        )
+        canvas.line(
+            (dot[0] - d2x * arm, dot[1] - d2y * arm),
+            (dot[0] + d2x * arm, dot[1] + d2y * arm),
+            width=0.38,
+            record=False,
+        )
+        return True
+
+    return False
+
+
+def draw_weld_root_gap(
+    canvas: Any,
+    dot: tuple[float, float],
+    along: tuple[float, float],
+    ext_dir: tuple[float, float],
+    draw_centre: tuple[float, float],
+    *,
+    units_coords: str = "INCH",
+    weld_dots: list[tuple[float, float]] | None = None,
+    seed_text: str = "gap",
+    ink: tuple[int, int, int] = (0, 0, 0),
+    pipe_width: float = 0.55,
+) -> None:
+    """Draw a realistic explicit ``1/8"`` (or ``3/32"`` / ``3mm``) butt-weld root gap.
+
+    Creates a tiny blank break (~1.4-2.2 mm) centered on ``dot`` in the pipe
+    stroke, with two closely-spaced parallel witness/extension lines shooting
+    out to an explicit gap dimension callout. Ground-truth weld count stays
+    strictly ONE butt weld at ``dot`` (the midpoint of the gap).
+    """
+    pdf = canvas.pdf
+    rng = _rng_for(f"{seed_text}:root_gap")
+    al_len = math.hypot(along[0], along[1])
+    if al_len < 1e-6:
+        return
+    ux, uy = along[0] / al_len, along[1] / al_len
+    px, py = -uy, ux
+
+    # Choose crisp isometric extension direction if sufficiently transverse to pipe
+    ex_len = math.hypot(ext_dir[0], ext_dir[1])
+    if ex_len > 1e-6 and abs(ux * (ext_dir[1] / ex_len) - uy * (ext_dir[0] / ex_len)) >= 0.45:
+        ex, ey = ext_dir[0] / ex_len, ext_dir[1] / ex_len
+    else:
+        ex, ey = px, py
+
+    gap_mm = rng.uniform(1.4, 2.2)
+    half_gap = gap_mm * 0.5
+    ext_len = rng.uniform(6.0, 8.2)
+
+    # Prefer shooting outward away from drawing centre, keeping inside bounds
+    out_dot = (dot[0] - draw_centre[0]) * ex + (dot[1] - draw_centre[1]) * ey
+    pref_sgn = 1.0 if out_dot >= 0.0 else -1.0
+    sgn = pref_sgn
+    if canvas.bounds is not None:
+        bx, by, bw, bh = canvas.bounds
+        cand_x = dot[0] + ex * sgn * (ext_len + 4.0)
+        cand_y = dot[1] + ey * sgn * (ext_len + 4.0)
+        if not (bx + 4.0 < cand_x < bx + bw - 4.0 and by + 4.0 < cand_y < by + bh - 4.0):
+            sgn = -pref_sgn
+    ex, ey = ex * sgn, ey * sgn
+
+    # 1) Crisp white blank knockout cutting the continuous pipe stroke at `dot`
+    ko_half_w = max(0.75, pipe_width * 0.65 + 0.40)
+    p_left = (dot[0] - ux * half_gap, dot[1] - uy * half_gap)
+    p_right = (dot[0] + ux * half_gap, dot[1] + uy * half_gap)
+    quad = [
+        (p_left[0] + px * ko_half_w, p_left[1] + py * ko_half_w),
+        (p_right[0] + px * ko_half_w, p_right[1] + py * ko_half_w),
+        (p_right[0] - px * ko_half_w, p_right[1] - py * ko_half_w),
+        (p_left[0] - px * ko_half_w, p_left[1] - py * ko_half_w),
+    ]
+    with pdf.local_context():
+        pdf.set_fill_color(255, 255, 255)
+        pdf.set_draw_color(255, 255, 255)
+        pdf.polygon(quad, style="F")
+
+    # 2) Tiny crisp bevel face ticks framing the two root-gap pipe ends
+    pdf.set_draw_color(*ink)
+    pdf.set_fill_color(*ink)
+    tick_half = 0.52
+    tick_w = max(0.24, min(0.45, pipe_width))
+    for end_pt in (p_left, p_right):
+        canvas.line(
+            (end_pt[0] - px * tick_half, end_pt[1] - py * tick_half),
+            (end_pt[0] + px * tick_half, end_pt[1] + py * tick_half),
+            width=tick_w,
+            record=False,
+        )
+
+    # 3) Two closely-spaced parallel witness / extension lines shooting out
+    dim_col = (0, 0, 0) if ink == (0, 0, 0) else ink
+    pdf.set_draw_color(*dim_col)
+    pdf.set_fill_color(*dim_col)
+    pdf.set_text_color(*dim_col)
+    pdf.set_line_width(0.18)
+
+    ext_start = 0.85
+    l0 = (p_left[0] + ex * ext_start, p_left[1] + ey * ext_start)
+    l1 = (p_left[0] + ex * ext_len, p_left[1] + ey * ext_len)
+    r0 = (p_right[0] + ex * ext_start, p_right[1] + ey * ext_start)
+    r1 = (p_right[0] + ex * ext_len, p_right[1] + ey * ext_len)
+    pdf.line(l0[0], l0[1], l1[0], l1[1])
+    pdf.line(r0[0], r0[1], r1[0], r1[1])
+
+    # 4) Outside opposing dimension arrows pointing inward onto the witness lines
+    d_arr = ext_len - 1.5
+    la = (p_left[0] + ex * d_arr, p_left[1] + ey * d_arr)
+    ra = (p_right[0] + ex * d_arr, p_right[1] + ey * d_arr)
+    tail_len = 2.6
+    la_out = (la[0] - ux * tail_len, la[1] - uy * tail_len)
+    ra_out = (ra[0] + ux * tail_len, ra[1] + uy * tail_len)
+    pdf.line(la_out[0], la_out[1], la[0], la[1])
+    pdf.line(ra_out[0], ra_out[1], ra[0], ra[1])
+
+    def _tiny_arrow(tip: tuple[float, float], back_dx: float, back_dy: float) -> None:
+        bpx, bpy = -back_dy, back_dx
+        base = (tip[0] + back_dx * 1.45, tip[1] + back_dy * 1.45)
+        pdf.polygon(
+            [
+                tip,
+                (base[0] + bpx * 0.42, base[1] + bpy * 0.42),
+                (base[0] - bpx * 0.42, base[1] - bpy * 0.42),
+            ],
+            style="F",
+        )
+
+    _tiny_arrow(la, -ux, -uy)
+    _tiny_arrow(ra, ux, uy)
+
+    # 5) Crisp gap dimension text ("1/8\"", "3/32\"", or "3mm")
+    if str(units_coords).upper() == "MM":
+        label = rng.choice(["3mm", "3.0", "2.5mm"])
+    else:
+        label = rng.choice(['1/8"', '1/8"', '3/32"'])
+    pdf.set_font("Helvetica", size=4.9)
+    tw = pdf.get_string_width(label)
+    th = 2.4
+    # Place text cleanly off the outer arrow tail on the roomier side
+    right_side = (ra_out[0] - draw_centre[0]) * ux + (ra_out[1] - draw_centre[1]) * uy >= 0.0
+    if right_side:
+        tx = ra_out[0] + ux * 1.0
+        ty = ra_out[1] + uy * 1.0
+        # Short horizontal landing bar if sloping
+        pdf.line(ra_out[0], ra_out[1], tx + 0.8, ty)
+        text_x = tx + 1.0
+    else:
+        tx = la_out[0] - ux * 1.0
+        ty = la_out[1] - uy * 1.0
+        pdf.line(la_out[0], la_out[1], tx - 0.8, ty)
+        text_x = tx - tw - 1.0
+    text_y = ty + 0.8
+    # Clamp inside bounds if available
+    if canvas.bounds is not None:
+        bx, by, bw, bh = canvas.bounds
+        text_x = max(bx + 1.5, min(bx + bw - tw - 1.5, text_x))
+        text_y = max(by + th + 1.0, min(by + bh - 1.5, text_y))
+
+    with pdf.local_context():
+        pdf.set_fill_color(255, 255, 255)
+        pdf.rect(text_x - 0.4, text_y - th + 0.2, tw + 0.8, th + 0.4, style="F")
+    pdf.text(text_x, text_y, label)
+    if hasattr(canvas, "label_boxes"):
+        canvas.label_boxes.append((text_x - 0.5, text_y - th, tw + 1.0, th + 0.8))
+
+
 # ---------------------------------------------------------------------------
 # Non-Weld Pipe Support / Hanger Clamp Symbols ON Straight Runs
 # ---------------------------------------------------------------------------
@@ -1240,35 +1467,59 @@ def draw_flow_arrows(
     pdf.set_draw_color(0, 0, 0)
     pdf.set_fill_color(0, 0, 0)
     pdf.set_text_color(0, 0, 0)
-    for (mx, my), (ux, uy), (px, py) in picked:
+    # Mix BOTH slim [1]-leadered flow arrows AND bold filled solid-black
+    # inline triangular flow arrowheads (W_HEADER_p07 / GOHT_p05 style).
+    if len(picked) >= 2:
+        styles = ["bold_inline", "slim_leadered"] + [
+            rng.choice(("bold_inline", "slim_leadered")) for _ in range(len(picked) - 2)
+        ]
+        rng.shuffle(styles)
+    else:
+        styles = [rng.choice(("bold_inline", "slim_leadered"))]
+
+    for arrow_style, ((mx, my), (ux, uy), (px, py)) in zip(styles, picked):
         sgn = rng.choice((-1.0, 1.0))
         dx, dy = ux * sgn, uy * sgn
-        # Mix standard and slim/compact filled flow arrowheads (matching real European/SmartPlant arrows)
-        slim = rng.random() < 0.55
-        tip_len = rng.uniform(1.15, 1.55) if slim else rng.uniform(1.6, 2.0)
-        base_len = rng.uniform(0.95, 1.35) if slim else rng.uniform(1.4, 1.8)
-        w_half = rng.uniform(0.62, 0.85) if slim else rng.uniform(0.95, 1.15)
-        tip = (mx + dx * tip_len, my + dy * tip_len)
-        base = (mx - dx * base_len, my - dy * base_len)
-        tri = [
-            tip,
-            (base[0] + px * w_half, base[1] + py * w_half),
-            (base[0] - px * w_half, base[1] - py * w_half),
-        ]
-        pdf.set_line_width(0.2)
-        pdf.polygon(tri, style="DF")
-        # Often accompanied by a small [1] pipe item square leadered directly to the arrow base
-        if rng.random() < 0.80:
-            side = rng.choice((-1.0, 1.0))
-            bx, by = mx + px * side * 4.4 - 1.7, my + py * side * 4.4 - 1.5
-            if _far_from_welds((bx, by), weld_dots, min_d=8.0):
-                pdf.set_line_width(0.18)
-                pdf.line(base[0], base[1], bx + 1.7, by + 1.5)
-                pdf.set_fill_color(255, 255, 255)
-                pdf.rect(bx, by, 3.4, 3.0, style="DF")
-                pdf.set_font("Helvetica", size=4.4)
-                pdf.text(bx + 1.0, by + 2.2, str(rng.choice(["1", "2"])))
-                pdf.set_fill_color(0, 0, 0)
+        if arrow_style == "bold_inline":
+            # Bold filled solid-black triangular flow arrowhead sitting directly
+            # inline on the pipe centerline (W_HEADER_p07 / GOHT_p05 style).
+            tip_len = rng.uniform(2.5, 3.2)
+            base_len = rng.uniform(2.1, 2.8)
+            w_half = rng.uniform(1.35, 1.75)
+            tip = (mx + dx * tip_len, my + dy * tip_len)
+            base = (mx - dx * base_len, my - dy * base_len)
+            tri = [
+                tip,
+                (base[0] + px * w_half, base[1] + py * w_half),
+                (base[0] - px * w_half, base[1] - py * w_half),
+            ]
+            pdf.set_line_width(0.24)
+            pdf.polygon(tri, style="DF")
+        else:
+            # Slim/compact filled flow arrowhead with optional [1] pipe item square
+            tip_len = rng.uniform(1.15, 1.55)
+            base_len = rng.uniform(0.95, 1.35)
+            w_half = rng.uniform(0.62, 0.85)
+            tip = (mx + dx * tip_len, my + dy * tip_len)
+            base = (mx - dx * base_len, my - dy * base_len)
+            tri = [
+                tip,
+                (base[0] + px * w_half, base[1] + py * w_half),
+                (base[0] - px * w_half, base[1] - py * w_half),
+            ]
+            pdf.set_line_width(0.2)
+            pdf.polygon(tri, style="DF")
+            if rng.random() < 0.85:
+                side = rng.choice((-1.0, 1.0))
+                bx, by = mx + px * side * 4.4 - 1.7, my + py * side * 4.4 - 1.5
+                if _far_from_welds((bx, by), weld_dots, min_d=8.0):
+                    pdf.set_line_width(0.18)
+                    pdf.line(base[0], base[1], bx + 1.7, by + 1.5)
+                    pdf.set_fill_color(255, 255, 255)
+                    pdf.rect(bx, by, 3.4, 3.0, style="DF")
+                    pdf.set_font("Helvetica", size=4.4)
+                    pdf.text(bx + 1.0, by + 2.2, str(rng.choice(["1", "2"])))
+                    pdf.set_fill_color(0, 0, 0)
 
 
 def draw_offset_triangles(
@@ -1279,10 +1530,13 @@ def draw_offset_triangles(
     draw_region: tuple[float, float, float, float],
     seed_text: str,
 ) -> None:
-    """Draw 1-2 solid-edged, diagonally hatched 45-degree rolling-offset triangles alongside pipe runs.
+    """Draw 1-2 solid-edged, diagonally hatched 45/30-degree rolling-offset triangles
+    alongside pipe runs, complete with the classic right-angle square indicator tucked
+    into the 90-degree vertex.
 
     Zero ground-truth welds: teaches vision models never to place weld pins on the
-    off-pipe right-angle corner or hypotenuse ends of a hatched offset triangle.
+    off-pipe right-angle corner, square indicator, or hypotenuse ends of a hatched
+    offset triangle.
     """
     pdf = canvas.pdf
     rng = _rng_for(f"{seed_text}:offset_tri")
@@ -1317,12 +1571,23 @@ def draw_offset_triangles(
         if drawn >= 2:
             break
         hyp = math.hypot(b[0] - a[0], b[1] - a[1])
-        leg_h = min(14.0, max(7.5, hyp * rng.uniform(0.38, 0.55)))
-        mid = (0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]))
+        # Build true right-triangle geometry (45-45-90 or 30-60-90) so the
+        # tucked right-angle square indicator sits cleanly at the 90-deg vertex.
+        is_30 = rng.random() < 0.35
+        if is_30:
+            t_foot = rng.choice((0.25, 0.75))
+            leg_h = min(13.5, max(7.0, hyp * 0.433))
+            ang = "30°"
+        else:
+            t_foot = 0.5
+            leg_h = min(14.0, max(7.5, hyp * 0.50))
+            ang = rng.choice(["45°", "45 DEG"])
+        foot = (a[0] + (b[0] - a[0]) * t_foot, a[1] + (b[1] - a[1]) * t_foot)
         side = rng.choice((-1.0, 1.0))
-        corner = (mid[0] + px * side * leg_h, mid[1] + py * side * leg_h)
+        corner = (foot[0] + px * side * leg_h, foot[1] + py * side * leg_h)
         if not (rx + 6.0 < corner[0] < rx + rw - 6.0 and ry + 6.0 < corner[1] < ry + rh - 6.0):
-            corner = (mid[0] - px * side * leg_h, mid[1] - py * side * leg_h)
+            side = -side
+            corner = (foot[0] + px * side * leg_h, foot[1] + py * side * leg_h)
             if not (rx + 6.0 < corner[0] < rx + rw - 6.0 and ry + 6.0 < corner[1] < ry + rh - 6.0):
                 continue
         if not _far_from_welds(corner, weld_dots, min_d=9.0):
@@ -1340,10 +1605,39 @@ def draw_offset_triangles(
             h0 = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
             h1 = (corner[0] + (b[0] - corner[0]) * t, corner[1] + (b[1] - corner[1]) * t)
             pdf.line(h0[0], h0[1], h1[0], h1[1])
-        # Small 45 deg / 30 deg angle note & offset leg dim beside the triangle corner
+
+        # Classic small right-angle square indicator tucked into the 90-deg vertex
+        v1x, v1y = a[0] - corner[0], a[1] - corner[1]
+        v2x, v2y = b[0] - corner[0], b[1] - corner[1]
+        l1 = math.hypot(v1x, v1y)
+        l2 = math.hypot(v2x, v2y)
+        if l1 > 2.5 and l2 > 2.5:
+            u1x, u1y = v1x / l1, v1y / l1
+            u2x, u2y = v2x / l2, v2y / l2
+            sq = min(2.4, max(1.5, min(l1, l2) * 0.22))
+            p1 = (corner[0] + u1x * sq, corner[1] + u1y * sq)
+            p2 = (corner[0] + u2x * sq, corner[1] + u2y * sq)
+            p12 = (corner[0] + u1x * sq + u2x * sq, corner[1] + u1y * sq + u2y * sq)
+            with pdf.local_context():
+                pdf.set_fill_color(255, 255, 255)
+                pdf.set_draw_color(0, 0, 0)
+                pdf.set_line_width(0.22)
+                pdf.polygon([corner, p1, p12, p2], style="DF")
+
+        # Small 45 deg / 30 deg angle note & offset leg dim cleanly outside the corner
         pdf.set_font("Helvetica", size=4.6)
-        ang = rng.choice(["45°", "45 DEG", "30°"])
-        pdf.text(corner[0] + 1.5, corner[1] + 1.5, f"{ang}  {rng.randint(1, 3)}'-{rng.randint(1, 11)}\"")
+        ang_txt = f"{ang}  {rng.randint(1, 3)}'-{rng.randint(1, 11)}\""
+        tw_ang = pdf.get_string_width(ang_txt)
+        ox_lbl = px * side * 3.0
+        oy_lbl = py * side * 3.0
+        lx = corner[0] + ox_lbl - (tw_ang + 1.0 if ox_lbl < -0.5 else 0.0)
+        ly = corner[1] + oy_lbl + (2.0 if oy_lbl > 0.5 else -0.8)
+        lx = max(rx + 2.0, min(rx + rw - tw_ang - 2.0, lx))
+        ly = max(ry + 4.0, min(ry + rh - 2.0, ly))
+        with pdf.local_context():
+            pdf.set_fill_color(255, 255, 255)
+            pdf.rect(lx - 0.5, ly - 2.3, tw_ang + 1.0, 2.9, style="F")
+        pdf.text(lx, ly, ang_txt)
         drawn += 1
 
 
@@ -1356,8 +1650,18 @@ def draw_dashed_continuations(
     draw_region: tuple[float, float, float, float],
     seed_text: str,
 ) -> None:
-    """Draw 1-2 realistic dashed continuation stubs + dashed continuation elbows + break squiggles
-    at true open spool endpoints with CONT'D ON DWG callouts (ZERO ground-truth welds on dashed side).
+    """Draw realistic dashed adjacent-drawing continuations at open spool ends
+    (both plain pipe ends and solid fittings like WN flanges/elbows):
+
+      - ``stub_elbow``    dashed stub + dashed phantom elbow + break squiggle
+      - ``ghost_reducer`` dashed trapezoid reducer + trailing stub + break squiggle
+      - ``ghost_tee``     dashed run + dashed branch tee + break squiggles
+      - ``ghost_flange``  dashed mating ghost flange + neck + break squiggle
+      - ``ghost_valve``   dashed bow-tie ghost valve + stem/handwheel + break squiggle
+
+    Plus realistic boxed/unboxed ``CONT. SHEET 2`` / ``CONT. ON DWG ...``
+    leader arrows pointing near open ends (ZERO ground-truth welds anywhere
+    on the dashed ghost components or leader arrowheads).
     """
     from .geometry import open_ends as _open_ends
 
@@ -1365,85 +1669,248 @@ def draw_dashed_continuations(
     rng = _rng_for(f"{seed_text}:continuations")
     rx, ry, rw, rh = draw_region
 
-    candidates: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    _skip = ("CAP", "BLIND", "GASKET", "BOLT", "SUPPORT", "MESSAGE", "CONNECTION")
+    candidates: list[tuple[tuple[float, float], tuple[float, float], str]] = []
     for comp, end_pt in _open_ends(doc):
         ctype = str(getattr(comp, "type", "")).upper()
-        if "CAP" in ctype or "BLIND" in ctype:
+        if any(tok in ctype for tok in _skip):
             continue
         eps = list(getattr(comp, "end_points", ()) or ())
-        if len(eps) < 2:
-            continue
+        cps = list(getattr(comp, "centre_points", ()) or ())
         p_open = proj.page(end_pt.xyz)
-        other = eps[1] if math.dist(eps[0].xyz, end_pt.xyz) < math.dist(eps[1].xyz, end_pt.xyz) else eps[0]
-        p_in = proj.page(other.xyz)
+        # For elbows, use the centre-point corner so outward points along the actual leg.
+        if "ELBOW" in ctype and cps:
+            p_in = proj.page(cps[0].xyz)
+        elif len(eps) >= 2:
+            other = eps[1] if math.dist(eps[0].xyz, end_pt.xyz) < math.dist(eps[1].xyz, end_pt.xyz) else eps[0]
+            p_in = proj.page(other.xyz)
+        else:
+            continue
         dx, dy = p_open[0] - p_in[0], p_open[1] - p_in[1]
         d = math.hypot(dx, dy)
         if d < 1e-4:
             continue
-        candidates.append((p_open, (dx / d, dy / d)))
+        candidates.append((p_open, (dx / d, dy / d), ctype))
 
     if not candidates:
         return
     rng.shuffle(candidates)
 
+    def _in_region(pt: tuple[float, float], pad: float = 2.0) -> bool:
+        return (rx + pad < pt[0] < rx + rw - pad) and (ry + pad < pt[1] < ry + rh - pad)
+
+    def _break_squiggle(pt: tuple[float, float], dvec: tuple[float, float]) -> None:
+        bpx, bpy = -dvec[1], dvec[0]
+        pdf.set_line_width(0.26)
+        s_pts = [
+            (pt[0] - bpx * 2.6, pt[1] - bpy * 2.6),
+            (pt[0] - bpx * 1.0 + dvec[0] * 0.95, pt[1] - bpy * 1.0 + dvec[1] * 0.95),
+            (pt[0] + bpx * 1.0 - dvec[0] * 0.95, pt[1] + bpy * 1.0 - dvec[1] * 0.95),
+            (pt[0] + bpx * 2.6, pt[1] + bpy * 2.6),
+        ]
+        for sa, sb in zip(s_pts, s_pts[1:]):
+            pdf.line(sa[0], sa[1], sb[0], sb[1])
+
+    def _filled_leader_arrow(tip: tuple[float, float], src: tuple[float, float]) -> None:
+        vx, vy = tip[0] - src[0], tip[1] - src[1]
+        vl = math.hypot(vx, vy)
+        if vl < 2.0:
+            return
+        ux, uy = vx / vl, vy / vl
+        px, py = -uy, ux
+        # Stop slightly short of the seam so the pipe end stays crisp
+        atip = (tip[0] - ux * 1.0, tip[1] - uy * 1.0)
+        pdf.set_line_width(0.20)
+        pdf.line(src[0], src[1], atip[0], atip[1])
+        base = (atip[0] - ux * 2.1, atip[1] - uy * 2.1)
+        pdf.set_fill_color(0, 0, 0)
+        pdf.polygon(
+            [
+                atip,
+                (base[0] + px * 0.60, base[1] + py * 0.60),
+                (base[0] - px * 0.60, base[1] - py * 0.60),
+            ],
+            style="F",
+        )
+
+    ghost_kinds = ["ghost_reducer", "ghost_tee", "ghost_flange", "ghost_valve", "stub_elbow"]
+    rng.shuffle(ghost_kinds)
+
     pdf.set_draw_color(0, 0, 0)
     pdf.set_text_color(0, 0, 0)
     drawn = 0
-    for (ex, ey), (ox, oy) in candidates:
-        if drawn >= 2:
+    for (ex, ey), (ox, oy), ctype in candidates:
+        if drawn >= 3:
             break
-        stub_len = rng.uniform(7.5, 11.5)
-        bend_len = rng.uniform(6.5, 10.5)
-        p_bend = (ex + ox * stub_len, ey + oy * stub_len)
-        # Turn vertically (down or up) or iso-axis toward sheet interior for the phantom elbow
-        b_dir = (0.0, 1.0) if p_bend[1] < ry + rh * 0.72 else (0.0, -1.0)
+        px, py = -oy, ox
+        # Turn vertically (or along 30-deg iso axis for vertical runs) toward sheet interior
+        b_dir = (0.0, 1.0) if ey < ry + rh * 0.68 else (0.0, -1.0)
         if abs(oy) > 0.85:
-            b_dir = (math.cos(math.radians(30)) * (1.0 if p_bend[0] < rx + rw * 0.5 else -1.0),
+            b_dir = (math.cos(math.radians(30)) * (1.0 if ex < rx + rw * 0.5 else -1.0),
                      math.sin(math.radians(30)))
-        p_end = (p_bend[0] + b_dir[0] * bend_len, p_bend[1] + b_dir[1] * bend_len)
-        if not (rx + 2.0 < p_end[0] < rx + rw - 2.0 and ry + 2.0 < p_end[1] < ry + rh - 2.0):
-            # Try shorter stub if near sheet margin
-            p_bend = (ex + ox * 5.5, ey + oy * 5.5)
-            p_end = (p_bend[0] + b_dir[0] * 5.5, p_bend[1] + b_dir[1] * 5.5)
-            if not (rx + 1.5 < p_end[0] < rx + rw - 1.5 and ry + 1.5 < p_end[1] < ry + rh - 1.5):
-                continue
-        if not _far_from_welds(p_bend, weld_dots, min_d=6.0):
+
+        # Pick ghost type (prefer ghost_flange if mating a solid flange, otherwise cycle all 5)
+        if "FLANGE" in ctype and rng.random() < 0.55:
+            kind = "ghost_flange"
+        else:
+            kind = ghost_kinds[drawn % len(ghost_kinds)]
+
+        # Check clearance inside draw_region for ~12 mm outward projection
+        probe = (ex + ox * 10.0, ey + oy * 10.0)
+        scale = 1.0 if _in_region(probe, pad=3.0) else 0.65
+        probe_scaled = (ex + ox * (10.0 * scale), ey + oy * (10.0 * scale))
+        if not _in_region(probe_scaled, pad=2.0):
+            continue
+        # Ensure the dashed ghost body doesn't stomp on unrelated real welds
+        mid_probe = (ex + ox * (6.0 * scale), ey + oy * (6.0 * scale))
+        if not _far_from_welds(mid_probe, weld_dots, min_d=4.5):
             continue
 
-        # Dashed phantom continuation stub + dashed continuation elbow (belongs to adjacent sheet!)
-        canvas.dashed((ex, ey), p_bend, width=0.32, dash=2.0, record=False)
-        canvas.dashed(p_bend, p_end, width=0.32, dash=2.0, record=False)
+        dash_w = 0.30
+        if kind == "ghost_reducer":
+            lead = 2.8 * scale
+            rlen = 6.2 * scale
+            tail = 4.5 * scale
+            p1 = (ex + ox * lead, ey + oy * lead)
+            p2 = (p1[0] + ox * rlen, p1[1] + oy * rlen)
+            p3 = (p2[0] + ox * tail, p2[1] + oy * tail)
+            if not _in_region(p3, pad=1.5):
+                continue
+            w1, w2 = 2.4 * scale, 1.15 * scale
+            canvas.dashed((ex, ey), p1, width=dash_w, dash=1.6, record=False)
+            # Dashed trapezoid body (4 sides)
+            c1a = (p1[0] + px * w1, p1[1] + py * w1)
+            c1b = (p1[0] - px * w1, p1[1] - py * w1)
+            c2a = (p2[0] + px * w2, p2[1] + py * w2)
+            c2b = (p2[0] - px * w2, p2[1] - py * w2)
+            canvas.dashed(c1a, c1b, width=dash_w, dash=1.4, record=False)
+            canvas.dashed(c1a, c2a, width=dash_w, dash=1.5, record=False)
+            canvas.dashed(c1b, c2b, width=dash_w, dash=1.5, record=False)
+            canvas.dashed(c2a, c2b, width=dash_w, dash=1.4, record=False)
+            canvas.dashed(p2, p3, width=dash_w, dash=1.6, record=False)
+            _break_squiggle(p3, (ox, oy))
 
-        # S-curve pipe-break squiggle at end of dashed continuation
-        bpx, bpy = -b_dir[1], b_dir[0]
-        pdf.set_line_width(0.28)
-        s_pts = [
-            (p_end[0] - bpx * 3.0, p_end[1] - bpy * 3.0),
-            (p_end[0] - bpx * 1.2 + b_dir[0] * 1.1, p_end[1] - bpy * 1.2 + b_dir[1] * 1.1),
-            (p_end[0] + bpx * 1.2 - b_dir[0] * 1.1, p_end[1] + bpy * 1.2 - b_dir[1] * 1.1),
-            (p_end[0] + bpx * 3.0, p_end[1] + bpy * 3.0),
-        ]
-        for a, b in zip(s_pts, s_pts[1:]):
-            pdf.line(a[0], a[1], b[0], b[1])
+        elif kind == "ghost_tee":
+            run_half = 5.2 * scale
+            branch_len = 7.0 * scale
+            p_mid = (ex + ox * run_half, ey + oy * run_half)
+            p_run = (ex + ox * (2.0 * run_half), ey + oy * (2.0 * run_half))
+            p_br = (p_mid[0] + b_dir[0] * branch_len, p_mid[1] + b_dir[1] * branch_len)
+            if not (_in_region(p_run, pad=1.5) and _in_region(p_br, pad=1.5)):
+                continue
+            canvas.dashed((ex, ey), p_run, width=dash_w, dash=1.8, record=False)
+            canvas.dashed(p_mid, p_br, width=dash_w, dash=1.8, record=False)
+            _break_squiggle(p_run, (ox, oy))
+            _break_squiggle(p_br, b_dir)
 
-        # CONT'D ON / FROM DWG callout block leadered to the continuation seam
+        elif kind == "ghost_flange":
+            gap = 0.85 if "FLANGE" in ctype else 0.0
+            neck_len = 5.5 * scale
+            stub_len = 5.0 * scale
+            f_at = (ex + ox * gap, ey + oy * gap)
+            p_neck = (f_at[0] + ox * neck_len, f_at[1] + oy * neck_len)
+            p_end = (p_neck[0] + ox * stub_len, p_neck[1] + oy * stub_len)
+            if not _in_region(p_end, pad=1.5):
+                continue
+            bar_h = 3.4 * scale
+            # Vertical/transverse dashed flange face bar + dashed neck + dashed stub
+            canvas.dashed(
+                (f_at[0] + px * bar_h, f_at[1] + py * bar_h),
+                (f_at[0] - px * bar_h, f_at[1] - py * bar_h),
+                width=0.36,
+                dash=1.4,
+                record=False,
+            )
+            canvas.dashed(f_at, p_end, width=dash_w, dash=1.8, record=False)
+            _break_squiggle(p_end, (ox, oy))
+
+        elif kind == "ghost_valve":
+            lead = 2.6 * scale
+            vlen = 6.4 * scale
+            tail = 4.2 * scale
+            p1 = (ex + ox * lead, ey + oy * lead)
+            pm = (p1[0] + ox * (vlen * 0.5), p1[1] + oy * (vlen * 0.5))
+            p2 = (p1[0] + ox * vlen, p1[1] + oy * vlen)
+            p3 = (p2[0] + ox * tail, p2[1] + oy * tail)
+            if not _in_region(p3, pad=1.5):
+                continue
+            vh = 2.2 * scale
+            v1a = (p1[0] + px * vh, p1[1] + py * vh)
+            v1b = (p1[0] - px * vh, p1[1] - py * vh)
+            v2a = (p2[0] + px * vh, p2[1] + py * vh)
+            v2b = (p2[0] - px * vh, p2[1] - py * vh)
+            canvas.dashed((ex, ey), p1, width=dash_w, dash=1.6, record=False)
+            # Dashed bow-tie valve outline
+            canvas.dashed(v1a, v1b, width=dash_w, dash=1.3, record=False)
+            canvas.dashed(v2a, v2b, width=dash_w, dash=1.3, record=False)
+            canvas.dashed(v1a, v2b, width=dash_w, dash=1.5, record=False)
+            canvas.dashed(v1b, v2a, width=dash_w, dash=1.5, record=False)
+            # Dashed stem + T-handwheel above valve center
+            stem_top = (pm[0] + b_dir[0] * (3.2 * scale), pm[1] + b_dir[1] * (3.2 * scale))
+            if _in_region(stem_top, pad=1.5):
+                canvas.dashed(pm, stem_top, width=0.24, dash=1.2, record=False)
+                hw = 2.0 * scale
+                canvas.dashed(
+                    (stem_top[0] - ox * hw, stem_top[1] - oy * hw),
+                    (stem_top[0] + ox * hw, stem_top[1] + oy * hw),
+                    width=0.26,
+                    dash=1.2,
+                    record=False,
+                )
+            canvas.dashed(p2, p3, width=dash_w, dash=1.6, record=False)
+            _break_squiggle(p3, (ox, oy))
+
+        else:
+            # Classic dashed continuation stub + dashed elbow + break squiggle
+            stub_len = rng.uniform(7.5, 11.0) * scale
+            bend_len = rng.uniform(6.5, 9.5) * scale
+            p_bend = (ex + ox * stub_len, ey + oy * stub_len)
+            p_end = (p_bend[0] + b_dir[0] * bend_len, p_bend[1] + b_dir[1] * bend_len)
+            if not (_in_region(p_bend, pad=1.5) and _in_region(p_end, pad=1.5)):
+                continue
+            canvas.dashed((ex, ey), p_bend, width=0.32, dash=2.0, record=False)
+            canvas.dashed(p_bend, p_end, width=0.32, dash=2.0, record=False)
+            _break_squiggle(p_end, b_dir)
+
+        # Realistic CONT. SHEET 2 / CONT. ON DWG ... boxed or unboxed leader arrow
         side = -1.0 if ex < rx + rw * 0.5 else 1.0
-        tx = max(rx + 4.0, min(rx + rw - 38.0, ex + side * 22.0 - (14.0 if side < 0 else 0.0)))
-        ty = max(ry + 8.0, min(ry + rh - 18.0, ey - 10.0))
-        if _far_from_welds((tx + 12.0, ty + 4.0), weld_dots, min_d=14.0):
-            pdf.set_line_width(0.22)
-            pdf.line(ex, ey, tx + (30.0 if side < 0 else 0.0), ty + 4.5)
-            pdf.set_font("Helvetica", size=4.6)
-            hdr = "CONT'D ON" if drawn == 0 else "CONT'D FROM"
-            lines = [
-                hdr,
-                "DWG",
-                f'{rng.choice(["1.5", "2", "4", "6"])}"-150S1-{rng.randint(1000, 9999)}-C-{rng.randint(1, 5)}',
-                f"E {rng.randint(1, 99)}'-{rng.randint(1, 11)} {rng.choice(['1/4', '5/16', '1/2'])}\"",
-                f"EL +{rng.randint(10, 120)}'-{rng.randint(1, 11)} {rng.choice(['3/16', '7/8', '1/2'])}\"",
-            ]
-            for li, ltxt in enumerate(lines):
-                pdf.text(tx, ty + li * 2.5, ltxt)
+        tx = max(rx + 4.0, min(rx + rw - 38.0, ex + side * 20.0 - (16.0 if side < 0 else 0.0)))
+        ty = max(ry + 8.0, min(ry + rh - 18.0, ey - 9.0))
+        if _far_from_welds((tx + 14.0, ty + 4.5), weld_dots, min_d=13.0):
+            boxed = (drawn % 2 == 0) if len(candidates) >= 2 else (rng.random() < 0.55)
+            if boxed:
+                # 4732_02_p17 style boxed CONT. SHEET / CONT. ON DWG callout with filled arrowhead
+                bw, bh = 31.0, 8.2
+                tx = max(rx + 3.0, min(rx + rw - bw - 3.0, tx))
+                ty = max(ry + 4.0, min(ry + rh - bh - 3.0, ty))
+                src_pt = (tx + (bw if side < 0 else 0.0), ty + bh * 0.5)
+                _filled_leader_arrow((ex, ey), src_pt)
+                pdf.set_fill_color(255, 255, 255)
+                pdf.set_line_width(0.28)
+                pdf.rect(tx, ty, bw, bh, style="DF")
+                pdf.set_font("Helvetica", style="B", size=4.6)
+                lbl1 = rng.choice([
+                    f"CONT. SHEET {rng.randint(2, 6)}",
+                    f"CONT. ON DWG {rng.randint(10, 49)}-{rng.randint(100, 999)}",
+                ])
+                pdf.text(tx + 1.5, ty + 3.4, lbl1)
+                pdf.set_font("Helvetica", size=4.2)
+                lbl2 = f"E {rng.randint(1, 99)}'-{rng.randint(1, 11)}\"  EL +{rng.randint(10, 120)}'-{rng.randint(0, 11)}\""
+                pdf.text(tx + 1.5, ty + 6.6, lbl2)
+            else:
+                src_pt = (tx + (28.0 if side < 0 else 0.0), ty + 4.5)
+                _filled_leader_arrow((ex, ey), src_pt)
+                pdf.set_font("Helvetica", size=4.6)
+                hdr = "CONT'D ON" if drawn == 0 else "CONT'D FROM"
+                lines = [
+                    hdr,
+                    "DWG",
+                    f'{rng.choice(["1.5", "2", "4", "6"])}"-150S1-{rng.randint(1000, 9999)}-C-{rng.randint(1, 5)}',
+                    f"E {rng.randint(1, 99)}'-{rng.randint(1, 11)} {rng.choice(['1/4', '5/16', '1/2'])}\"",
+                    f"EL +{rng.randint(10, 120)}'-{rng.randint(1, 11)} {rng.choice(['3/16', '7/8', '1/2'])}\"",
+                ]
+                for li, ltxt in enumerate(lines):
+                    pdf.text(tx, ty + li * 2.5, ltxt)
         drawn += 1
 
 
@@ -1561,9 +2028,21 @@ def draw_hard_distractors(
     bom_rect: tuple[float, float, float, float] | None,
     weld_dots: list[tuple[float, float]],
     seed_text: str,
+    proj: Any = None,
+    comps: list[tuple[Any, str]] | None = None,
 ) -> None:
-    """Draw realistic non-GT distractors: 2D structural detail inset, inline symbol legend,
-    translucent yellow highlighter bar, and inked IFC/PE circular stamp.
+    """Draw realistic non-GT distractors:
+
+      - Inline ``SYMBOL LEGEND:`` strip
+      - 2D structural ``DETAIL 1`` elevation mixing BOTH horizontal pipe-on-I-beam
+        AND vertical pipe-in-trunnion / structural frame (``AWWT_p09`` style:
+        bolted flange/trunnion, ``2'-8"`` / ``1'-8"`` dims, ``[6]`` / ``[10]``
+        part boxes, ``TYP 4 1/4"`` weld callout — 0 process welds)
+      - ``EXIST / NEW`` ``T/A`` scope-boundary break line with diamond/hexagon
+        ``T/A`` tie-in tag (``ALKY_H2_p05`` style — 0 welds on boundary line)
+      - Non-process dummy pipe-support leg / shoe (``4" PIPE SUPPORT`` / trunnion
+        stub annotated ``SUPPORT - NO PROCESS WELD`` or ``S14`` / ``PS-07`` — 0 welds)
+      - Inked IFC circular stamp & translucent yellow BOM highlighter bar
     """
     pdf = canvas.pdf
     rng = _rng_for(f"{seed_text}:distractors")
@@ -1571,9 +2050,28 @@ def draw_hard_distractors(
     pdf.set_draw_color(0, 0, 0)
     pdf.set_text_color(0, 0, 0)
 
+    placed_rects: list[tuple[float, float, float, float]] = []
+
+    def _rect_clear(x: float, y: float, w: float, h: float, pad: float = 3.0) -> bool:
+        if x < rx + 2.0 or y < ry + 2.0 or x + w > rx + rw - 2.0 or y + h > ry + rh - 2.0:
+            return False
+        for ox, oy, ow, oh in placed_rects:
+            if not (x + w + pad < ox or ox + ow + pad < x or y + h + pad < oy or oy + oh + pad < y):
+                return False
+        check_pts = [
+            (x + w * 0.5, y + h * 0.5),
+            (x + w * 0.2, y + h * 0.2),
+            (x + w * 0.8, y + h * 0.8),
+            (x + w * 0.2, y + h * 0.8),
+            (x + w * 0.8, y + h * 0.2),
+        ]
+        return all(_far_from_welds(p, weld_dots, min_d=14.0) for p in check_pts)
+
+    # 1) Inline symbol legend (bottom-left, cleanly right of NOT TO SCALE stamp)
     leg_w, leg_h = 92.0, 9.5
-    lx, ly = rx + 4.0, ry + rh - leg_h - 1.5
-    if _far_from_welds((lx + leg_w / 2.0, ly + leg_h / 2.0), weld_dots, min_d=18.0):
+    lx, ly = rx + 36.0, ry + rh - leg_h - 2.5
+    if _rect_clear(lx, ly, leg_w, leg_h, pad=2.0):
+        placed_rects.append((lx, ly, leg_w, leg_h))
         pdf.set_fill_color(255, 255, 255)
         pdf.set_line_width(0.28)
         pdf.rect(lx, ly, leg_w, leg_h, style="DF")
@@ -1588,81 +2086,10 @@ def draw_hard_distractors(
         pdf.line(lx + 72.0, ly + 4.2, lx + 72.0, ly + 7.4)
         pdf.text(lx + 74.0, ly + 6.8, "FLANGE")
 
-    dw, dh = 46.0, 28.0
-    dx, dy = rx + rw - dw - 4.0, ry + rh - dh - 4.0
-    if _far_from_welds((dx + dw / 2.0, dy + dh / 2.0), weld_dots, min_d=24.0):
-        pdf.set_fill_color(255, 255, 255)
-        pdf.set_line_width(0.35)
-        pdf.rect(dx, dy, dw, dh, style="DF")
-        pdf.set_font("Helvetica", style="B", size=5.2)
-        pdf.text(dx + 2.0, dy + 4.0, "DETAIL 1 - PIPE SUPPORT (NTS)")
-        pdf.set_line_width(0.45)
-        pdf.line(dx + 8.0, dy + 22.0, dx + 38.0, dy + 22.0)
-        pdf.rect(dx + 18.0, dy + 10.0, 10.0, 12.0)
-        pdf.ellipse(dx + 19.5, dy + 6.0, 7.0, 4.0)
-        pdf.set_line_width(0.25)
-        pdf.line(dx + 28.0, dy + 21.0, dx + 34.0, dy + 15.0)
-        pdf.line(dx + 34.0, dy + 15.0, dx + 43.0, dy + 15.0)
-        pdf.line(dx + 36.0, dy + 15.0, dx + 36.0, dy + 13.0)
-        pdf.line(dx + 36.0, dy + 13.0, dx + 38.5, dy + 15.0)
-        pdf.set_font("Helvetica", size=4.2)
-        pdf.text(dx + 34.5, dy + 12.2, '1/4" TYP')
-
-    # Large unboxed 2D orthogonal structural / pipe-support elevation view (AWWT-style distraction)
-    if rng.random() < 0.70:
-        ew, eh = 74.0, 42.0
-        elev_spots = [
-            (rx + rw - ew - 6.0, ry + rh - eh - 6.0),
-            (rx + 6.0, ry + rh - eh - 14.0),
-            (rx + 6.0, ry + 16.0),
-        ]
-        rng.shuffle(elev_spots)
-        for ex, ey in elev_spots:
-            # Check center and 4 corners are well clear of real process welds
-            check_pts = [
-                (ex + ew * 0.5, ey + eh * 0.5),
-                (ex + ew * 0.25, ey + eh * 0.25),
-                (ex + ew * 0.75, ey + eh * 0.75),
-                (ex + ew * 0.25, ey + eh * 0.75),
-                (ex + ew * 0.75, ey + eh * 0.25),
-            ]
-            if not all(_far_from_welds(p, weld_dots, min_d=18.0) for p in check_pts):
-                continue
-            pdf.set_draw_color(0, 0, 0)
-            pdf.set_fill_color(255, 255, 255)
-            pdf.set_line_width(0.32)
-            # Optional top structural dimension bar (e.g. 5'-4")
-            pdf.line(ex + 8.0, ey + 4.0, ex + ew - 8.0, ey + 4.0)
-            pdf.line(ex + 8.0, ey + 2.5, ex + 8.0, ey + 6.0)
-            pdf.line(ex + ew - 8.0, ey + 2.5, ex + ew - 8.0, ey + 6.0)
-            pdf.set_font("Helvetica", size=4.6)
-            pdf.text(ex + ew * 0.44, ey + 3.2, f"{rng.randint(3, 8)}'-{rng.randint(0, 11)}\"")
-            # Double-line vertical pipe column (2D orthogonal, NOT process isometric)
-            vx = ex + ew * 0.50
-            pdf.set_line_width(0.38)
-            pdf.rect(vx - 2.2, ey + 7.0, 4.4, 24.0)
-            # Horizontal structural steel I-beam / bracket crossing below
-            by_beam = ey + 24.0
-            pdf.line(ex + 4.0, by_beam, ex + ew - 4.0, by_beam)
-            pdf.line(ex + 4.0, by_beam + 1.8, ex + ew - 4.0, by_beam + 1.8)
-            pdf.line(ex + 4.0, by_beam + 5.5, ex + ew - 4.0, by_beam + 5.5)
-            # Wall-bracket clamp & gusset plate at bottom of vertical column
-            pdf.set_fill_color(30, 30, 30)
-            pdf.rect(vx - 3.6, by_beam + 5.5, 7.2, 3.2, style="DF")
-            pdf.set_fill_color(255, 255, 255)
-            pdf.set_line_width(0.24)
-            # Structural fillet-weld symbol (TYP 2  1/4") pointing at steel bracket
-            pdf.line(vx + 3.6, by_beam + 7.0, vx + 12.0, by_beam + 11.5)
-            pdf.line(vx + 12.0, by_beam + 11.5, vx + 26.0, by_beam + 11.5)
-            pdf.line(vx + 17.0, by_beam + 11.5, vx + 17.0, by_beam + 9.2)
-            pdf.line(vx + 17.0, by_beam + 9.2, vx + 19.6, by_beam + 11.5)
-            pdf.set_font("Helvetica", size=4.4)
-            pdf.text(vx + 11.0, by_beam + 10.6, 'TYP 2  1/4"')
-            pdf.text(ex + 5.0, by_beam - 2.0, f'{rng.choice(["4", "6", "8"])}"-24-P-00{rng.randint(40, 99)}-AAAA2')
-            break
-
+    # 2) Circular IFC stamp (top-right, placed early so elevations avoid it)
     sx, sy = rx + rw - 16.0, ry + 16.0
-    if _far_from_welds((sx, sy), weld_dots, min_d=18.0):
+    if _rect_clear(sx - 10.5, sy - 10.5, 21.0, 21.0, pad=2.0):
+        placed_rects.append((sx - 10.5, sy - 10.5, 21.0, 21.0))
         scol = rng.choice([(175, 25, 25), (30, 65, 165)])
         pdf.set_draw_color(*scol)
         pdf.set_text_color(*scol)
@@ -1673,7 +2100,313 @@ def draw_hard_distractors(
         pdf.set_font("Helvetica", style="B", size=4.4)
         pdf.text(sx - 6.8, sy - 1.5, "ISSUED FOR")
         pdf.text(sx - 7.4, sy + 2.5, "CONSTRUCTION")
+        pdf.set_draw_color(0, 0, 0)
+        pdf.set_text_color(0, 0, 0)
 
+    # 3) 2D Structural DETAIL 1 Elevation: mix Vertical pipe-in-trunnion / frame
+    #    (AWWT_p09 style) AND Horizontal pipe-on-I-beam elevation
+    detail_mode = "vertical_trunnion" if rng.random() < 0.55 else "horizontal_ibeam"
+    if detail_mode == "vertical_trunnion":
+        ew, eh = 56.0, 52.0
+        elev_spots = [
+            (rx + rw - ew - 4.0, ry + rh - eh - 4.0),
+            (rx + 4.0, ry + rh - eh - 14.0),
+            (rx + 4.0, ry + 22.0),
+            (rx + rw - ew - 4.0, ry + 30.0),
+        ]
+        for ex, ey in elev_spots:
+            if not _rect_clear(ex, ey, ew, eh, pad=2.5):
+                continue
+            placed_rects.append((ex, ey, ew, eh))
+            pdf.set_draw_color(0, 0, 0)
+            pdf.set_fill_color(255, 255, 255)
+            pdf.set_line_width(0.32)
+            pdf.rect(ex, ey, ew, eh, style="DF")
+
+            # Header title: DETAIL 1 - TRUNNION SUPPORT (NTS)
+            pdf.set_font("Helvetica", style="B", size=5.2)
+            pdf.text(ex + 3.0, ey + 4.5, "DETAIL 1 - TRUNNION SUPPORT (NTS)")
+            pdf.set_line_width(0.22)
+            pdf.line(ex + 3.0, ey + 5.3, ex + 40.0, ey + 5.3)
+
+            # Structural steel frame (outer left/right columns + lower support beam)
+            vx = ex + 26.0
+            top_y = ey + 10.0
+            beam_y = ey + 36.0
+            pdf.set_line_width(0.30)
+            pdf.line(ex + 12.0, beam_y, ex + 44.0, beam_y)
+            pdf.line(ex + 12.0, beam_y + 1.4, ex + 44.0, beam_y + 1.4)
+            pdf.line(ex + 12.0, beam_y + 4.2, ex + 44.0, beam_y + 4.2)
+            # Left & right vertical structural frame columns
+            pdf.rect(ex + 13.5, top_y + 2.0, 2.2, beam_y - top_y - 2.0)
+            pdf.rect(ex + 39.5, top_y + 2.0, 2.2, beam_y - top_y - 2.0)
+
+            # Double-line vertical pipe column + upper bolted flange pair
+            pdf.set_line_width(0.38)
+            pdf.rect(vx - 2.4, top_y, 4.8, 17.5)
+            # Bolted flange pair near upper pipe section
+            fy = top_y + 6.5
+            pdf.set_line_width(0.45)
+            pdf.line(vx - 5.2, fy, vx + 5.2, fy)
+            pdf.line(vx - 5.2, fy + 1.3, vx + 5.2, fy + 1.3)
+            # Bolt ticks across flange
+            pdf.set_line_width(0.22)
+            for bx_off in (-4.1, 4.1):
+                pdf.line(vx + bx_off, fy - 1.1, vx + bx_off, fy + 2.4)
+
+            # Trunnion sleeve + baseplate resting on steel beam
+            pdf.set_line_width(0.36)
+            pdf.rect(vx - 3.3, top_y + 17.5, 6.6, beam_y - (top_y + 17.5))
+            pdf.set_fill_color(40, 40, 40)
+            pdf.rect(vx - 5.0, beam_y - 1.6, 10.0, 1.6, style="DF")
+            pdf.set_fill_color(255, 255, 255)
+
+            # Orthogonal dimensions: 2'-8" vertical & 1'-8" horizontal
+            pdf.set_line_width(0.18)
+            dx_dim = ex + 6.5
+            pdf.line(dx_dim, top_y, dx_dim, beam_y)
+            pdf.line(dx_dim - 1.2, top_y, ex + 12.0, top_y)
+            pdf.line(dx_dim - 1.2, beam_y, ex + 12.0, beam_y)
+            pdf.set_font("Helvetica", size=4.2)
+            pdf.text(ex + 1.4, (top_y + beam_y) * 0.5 + 1.0, "2'-8\"")
+
+            dy_dim = ey + 45.0
+            pdf.line(ex + 14.6, dy_dim, ex + 40.6, dy_dim)
+            pdf.line(ex + 14.6, beam_y + 4.4, ex + 14.6, dy_dim + 1.2)
+            pdf.line(ex + 40.6, beam_y + 4.4, ex + 40.6, dy_dim + 1.2)
+            pdf.text(vx - 3.2, dy_dim - 0.8, "1'-8\"")
+
+            # Part callout boxes [6] and [10] with clean leaders (upper-right)
+            for b_lbl, target_pt, box_pt in (
+                ("6", (vx + 3.3, top_y + 18.0), (ex + 47.0, top_y + 3.5)),
+                ("10", (vx + 5.0, beam_y - 0.8), (ex + 47.0, top_y + 11.0)),
+            ):
+                pdf.set_line_width(0.20)
+                pdf.line(target_pt[0], target_pt[1], box_pt[0], box_pt[1] + 2.0)
+                pdf.set_fill_color(255, 255, 255)
+                pdf.rect(box_pt[0], box_pt[1], 5.5, 4.0, style="DF")
+                pdf.set_font("Helvetica", style="B", size=4.4)
+                pdf.text(box_pt[0] + (1.7 if len(b_lbl) == 1 else 0.9), box_pt[1] + 2.9, b_lbl)
+
+            # Structural fillet-weld callout (TYP 4 1/4") cleanly right of the steel frame
+            w_ref_y = beam_y - 4.0
+            pdf.set_line_width(0.22)
+            pdf.line(vx + 3.3, beam_y - 1.6, ex + 42.5, w_ref_y)
+            pdf.line(ex + 42.5, w_ref_y, ex + 54.5, w_ref_y)
+            pdf.line(ex + 49.5, w_ref_y, ex + 49.5, w_ref_y - 2.0)
+            pdf.line(ex + 49.5, w_ref_y - 2.0, ex + 51.8, w_ref_y)
+            pdf.set_font("Helvetica", size=3.8)
+            with pdf.local_context():
+                pdf.set_fill_color(255, 255, 255)
+                pdf.rect(ex + 42.4, w_ref_y + 0.4, 12.2, 2.8, style="F")
+            pdf.text(ex + 42.6, w_ref_y + 2.7, 'TYP 4 1/4"')
+            break
+    else:
+        # Horizontal pipe-on-I-beam DETAIL 1 elevation
+        ew, eh = 68.0, 38.0
+        elev_spots = [
+            (rx + rw - ew - 4.0, ry + rh - eh - 4.0),
+            (rx + 4.0, ry + rh - eh - 14.0),
+            (rx + 4.0, ry + 22.0),
+        ]
+        for ex, ey in elev_spots:
+            if not _rect_clear(ex, ey, ew, eh, pad=2.5):
+                continue
+            placed_rects.append((ex, ey, ew, eh))
+            pdf.set_draw_color(0, 0, 0)
+            pdf.set_fill_color(255, 255, 255)
+            pdf.set_line_width(0.32)
+            pdf.rect(ex, ey, ew, eh, style="DF")
+            pdf.set_font("Helvetica", style="B", size=5.0)
+            pdf.text(ex + 2.5, ey + 4.2, "DETAIL 1 - PIPE SUPPORT (NTS)")
+            # Top structural dimension bar
+            pdf.set_line_width(0.20)
+            pdf.line(ex + 8.0, ey + 7.5, ex + ew - 8.0, ey + 7.5)
+            pdf.line(ex + 8.0, ey + 6.0, ex + 8.0, ey + 9.2)
+            pdf.line(ex + ew - 8.0, ey + 6.0, ex + ew - 8.0, ey + 9.2)
+            pdf.set_font("Helvetica", size=4.4)
+            pdf.text(ex + ew * 0.44, ey + 6.9, f"{rng.randint(3, 8)}'-{rng.randint(0, 11)}\"")
+            # Double-line vertical pipe column on horizontal I-beam
+            vx = ex + ew * 0.44
+            pdf.set_line_width(0.36)
+            pdf.rect(vx - 2.2, ey + 10.0, 4.4, 15.0)
+            by_beam = ey + 21.0
+            pdf.line(ex + 4.0, by_beam, ex + ew - 4.0, by_beam)
+            pdf.line(ex + 4.0, by_beam + 1.6, ex + ew - 4.0, by_beam + 1.6)
+            pdf.line(ex + 4.0, by_beam + 5.0, ex + ew - 4.0, by_beam + 5.0)
+            pdf.set_fill_color(30, 30, 30)
+            pdf.rect(vx - 3.6, by_beam + 5.0, 7.2, 2.8, style="DF")
+            pdf.set_fill_color(255, 255, 255)
+            pdf.set_line_width(0.22)
+            pdf.line(vx + 3.6, by_beam + 6.4, vx + 11.0, by_beam + 10.5)
+            pdf.line(vx + 11.0, by_beam + 10.5, vx + 25.0, by_beam + 10.5)
+            pdf.line(vx + 16.0, by_beam + 10.5, vx + 16.0, by_beam + 8.5)
+            pdf.line(vx + 16.0, by_beam + 8.5, vx + 18.4, by_beam + 10.5)
+            pdf.set_font("Helvetica", size=4.2)
+            pdf.text(vx + 10.2, by_beam + 13.2, 'TYP 2  1/4"')
+            pdf.text(ex + 5.0, by_beam - 1.8, f'{rng.choice(["4", "6", "8"])}"-24-P-00{rng.randint(40, 99)}-AAAA2')
+            break
+
+    # Collect straight-pipe candidate midpoints for scope-boundary & dummy support leg
+    pipe_spots: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float]]] = []
+    if proj is not None and comps:
+        for comp, _ref in comps:
+            if str(getattr(comp, "type", "")).upper() != "PIPE":
+                continue
+            pts = comp.all_points()
+            if len(pts) < 2:
+                continue
+            p0 = proj.page(pts[0].xyz)
+            p1 = proj.page(pts[-1].xyz)
+            seg_len = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+            if seg_len < 16.0:
+                continue
+            ux, uy = (p1[0] - p0[0]) / seg_len, (p1[1] - p0[1]) / seg_len
+            for frac in (0.28, 0.50, 0.72):
+                mx = p0[0] + (p1[0] - p0[0]) * frac
+                my = p0[1] + (p1[1] - p0[1]) * frac
+                if _far_from_welds((mx, my), weld_dots, min_d=9.0):
+                    pipe_spots.append(((mx, my), (ux, uy), (-uy, ux)))
+    rng.shuffle(pipe_spots)
+    used_spots: list[tuple[float, float]] = []
+
+    # 4) EXIST / NEW  T/A scope-boundary break line (ALKY_H2_p05 style — 0 welds)
+    scope_anchor = None
+    for spot in pipe_spots:
+        pt, (ux, uy), (px, py) = spot
+        if (rx + 18.0 < pt[0] < rx + rw - 18.0) and (ry + 18.0 < pt[1] < ry + rh - 18.0):
+            if all(
+                (pt[0] + 18.0 < ox or ox + ow + 18.0 < pt[0] or pt[1] + 18.0 < oy or oy + oh + 18.0 < pt[1])
+                for ox, oy, ow, oh in placed_rects
+            ):
+                scope_anchor = spot
+                break
+    if scope_anchor is None:
+        # Fallback clear spot inside draw_region when no pipe list passed or all spots near details
+        for fx, fy in ((rx + rw * 0.25, ry + 34.0), (rx + rw * 0.62, ry + 42.0), (rx + rw * 0.40, ry + 36.0)):
+            if _rect_clear(fx - 14.0, fy - 14.0, 28.0, 28.0, pad=2.0):
+                scope_anchor = ((fx, fy), (1.0, 0.0), (0.0, 1.0))
+                break
+
+    if scope_anchor is not None:
+        (mx, my), (ux, uy), (px, py) = scope_anchor
+        used_spots.append((mx, my))
+        half_len = rng.uniform(12.5, 16.5)
+        a_pt = (mx - px * half_len, my - py * half_len)
+        b_pt = (mx + px * half_len, my + py * half_len)
+        # Chain-dot / long-dash scope boundary line
+        with pdf.local_context():
+            pdf.set_draw_color(20, 20, 20)
+            pdf.set_line_width(0.32)
+            pdf.set_dash_pattern(dash=3.5, gap=1.6)
+            pdf.line(a_pt[0], a_pt[1], b_pt[0], b_pt[1])
+        # EXIST | NEW labels straddling opposite sides right beside the upper break-line tip
+        end_lbl = a_pt if a_pt[1] < b_pt[1] else b_pt
+        pdf.set_font("Helvetica", style="B", size=4.8)
+        for lbl, sgn in (("EXIST", -1.0), ("NEW", 1.0)):
+            tw = pdf.get_string_width(lbl)
+            lx_t = end_lbl[0] + ux * sgn * (2.6 + tw * 0.5) - tw * 0.5
+            ly_t = end_lbl[1] + uy * sgn * 2.0 + 1.2
+            lx_t = max(rx + 2.5, min(rx + rw - tw - 2.5, lx_t))
+            ly_t = max(ry + 5.0, min(ry + rh - 3.0, ly_t))
+            with pdf.local_context():
+                pdf.set_fill_color(255, 255, 255)
+                pdf.rect(lx_t - 0.5, ly_t - 2.4, tw + 1.0, 3.0, style="F")
+            pdf.text(lx_t, ly_t, lbl)
+
+        # Diamond or Hexagon T/A tie-in tag leadered off the other end of the scope line
+        other_end = b_pt if end_lbl == a_pt else a_pt
+        existing_lbls = list(getattr(canvas, "label_boxes", ()))
+        tag_cx, tag_cy = other_end[0] + ux * 8.0, other_end[1] + 5.0
+        for off_x, off_y in ((ux * 8.0, 5.0), (-ux * 10.0, 6.0), (ux * 10.0, -6.0), (-ux * 10.0, -6.0)):
+            cand_x = max(rx + 10.0, min(rx + rw - 10.0, other_end[0] + off_x))
+            cand_y = max(ry + 8.0, min(ry + rh - 8.0, other_end[1] + off_y))
+            tbox = (cand_x - 7.0, cand_y - 4.5, 14.0, 9.0)
+            if not any(
+                not (tbox[0] + tbox[2] < ob[0] or ob[0] + ob[2] < tbox[0]
+                     or tbox[1] + tbox[3] < ob[1] or ob[1] + ob[3] < tbox[1])
+                for ob in existing_lbls
+            ):
+                tag_cx, tag_cy = cand_x, cand_y
+                break
+        if _far_from_welds((tag_cx, tag_cy), weld_dots, min_d=10.0):
+            pdf.set_line_width(0.22)
+            pdf.line(other_end[0], other_end[1], tag_cx, tag_cy)
+            tw_tag, th_tag = 6.2, 3.4
+            if rng.random() < 0.5:
+                # Hexagon tie-in tag
+                poly = [
+                    (tag_cx - tw_tag, tag_cy),
+                    (tag_cx - tw_tag * 0.55, tag_cy - th_tag),
+                    (tag_cx + tw_tag * 0.55, tag_cy - th_tag),
+                    (tag_cx + tw_tag, tag_cy),
+                    (tag_cx + tw_tag * 0.55, tag_cy + th_tag),
+                    (tag_cx - tw_tag * 0.55, tag_cy + th_tag),
+                ]
+            else:
+                # Diamond tie-in tag
+                poly = [
+                    (tag_cx, tag_cy - th_tag - 0.6),
+                    (tag_cx + tw_tag, tag_cy),
+                    (tag_cx, tag_cy + th_tag + 0.6),
+                    (tag_cx - tw_tag, tag_cy),
+                ]
+            pdf.set_fill_color(255, 255, 255)
+            pdf.set_line_width(0.32)
+            pdf.polygon(poly, style="DF")
+            tag_txt = rng.choice(["T/A", f"T/A-{rng.randint(1, 9)}", f"TP-{rng.randint(10, 49)}"])
+            pdf.set_font("Helvetica", style="B", size=4.6)
+            ttw = pdf.get_string_width(tag_txt)
+            pdf.text(tag_cx - ttw * 0.5, tag_cy + 1.2, tag_txt)
+            placed_rects.append((tag_cx - tw_tag - 1.0, tag_cy - th_tag - 1.0, 2 * tw_tag + 2.0, 2 * th_tag + 2.0))
+
+    # 5) Non-process dummy pipe-support leg / trunnion shoe (0 welds)
+    leg_spot = None
+    for spot in pipe_spots:
+        pt = spot[0]
+        if all(math.hypot(pt[0] - u[0], pt[1] - u[1]) >= 14.0 for u in used_spots):
+            if (rx + 12.0 < pt[0] < rx + rw - 12.0) and (ry + 12.0 < pt[1] < ry + rh - 22.0):
+                leg_spot = spot
+                break
+    if leg_spot is not None:
+        (mx, my), (ux, uy), (px, py) = leg_spot
+        leg_len = rng.uniform(9.5, 13.0)
+        foot_y = min(ry + rh - 12.0, my + leg_len)
+        if foot_y - my >= 6.5 and _far_from_welds((mx, foot_y), weld_dots, min_d=9.0):
+            # Double-line dummy pipe-support trunnion leg descending to baseplate shoe
+            pdf.set_draw_color(0, 0, 0)
+            pdf.set_fill_color(255, 255, 255)
+            pdf.set_line_width(0.30)
+            pdf.rect(mx - 1.15, my, 2.3, foot_y - my, style="DF")
+            # Horizontal baseplate shoe + ground-hatch ticks
+            pdf.set_line_width(0.42)
+            pdf.line(mx - 3.6, foot_y, mx + 3.6, foot_y)
+            pdf.set_line_width(0.20)
+            for hx in (-3.0, -1.5, 0.0, 1.5, 3.0):
+                pdf.line(mx + hx, foot_y, mx + hx - 1.2, foot_y + 1.8)
+            # Support annotation callout cleanly below shoe (avoiding sloping pipe above)
+            # Pick horizontal side away from downward pipe slope
+            side = -1.0 if (ux * uy > 0.05) else 1.0
+            bw, bh = 30.0, 6.2
+            bx = max(rx + 3.0, min(rx + rw - bw - 3.0, mx + side * 8.0 - (bw if side < 0 else 0.0)))
+            by = max(ry + 4.0, min(ry + rh - bh - 4.0, foot_y + 3.0))
+            if _far_from_welds((bx + bw * 0.5, by + bh * 0.5), weld_dots, min_d=12.0):
+                pdf.set_line_width(0.20)
+                pdf.line(mx + (1.15 if side > 0 else -1.15), foot_y - 2.0,
+                         bx + (0.0 if side > 0 else bw), by + bh * 0.5)
+                pdf.set_fill_color(255, 255, 255)
+                pdf.rect(bx, by, bw, bh, style="DF")
+                pdf.set_font("Helvetica", style="B", size=4.3)
+                line1 = rng.choice(['4" PIPE SUPPORT', '3" DUMMY LEG', '2" TRUNNION SUPPORT'])
+                line2 = rng.choice([
+                    "SUPPORT - NO PROCESS WELD",
+                    f"S{rng.randint(10, 28)} / PS-{rng.randint(1, 19):02d}",
+                ])
+                pdf.text(bx + 1.2, by + 2.6, line1)
+                pdf.set_font("Helvetica", size=3.9)
+                pdf.text(bx + 1.2, by + 5.2, _fit(pdf, line2, bw - 2.4))
+
+    # 6) Optional translucent yellow BOM highlighter bar
     if bom_rect is not None and rng.random() < 0.65:
         bx, by, bw, bh = bom_rect
         hy = by + rng.uniform(16.0, min(55.0, max(18.0, bh - 20.0)))

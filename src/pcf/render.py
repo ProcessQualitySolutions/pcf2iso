@@ -71,15 +71,17 @@ from .model import Component, PcfDocument, Point
 from .skeys import (classify, filter_symbol, is_annotation_symbol, is_blind_flange,
                     is_instrument_valve, is_pulled_bend, is_slip_on_flange, is_weld_coupling,
                     looks_like_flange, valve_operator, valve_subtype)
-from .themes import (BOM_SIDES, INK_COLORS, SHEET_THEMES, WELD_MARK_STYLES,
-                     apply_spool_viewport, draw_cad_clutter, draw_cad_redlines,
+from .themes import (BOM_SIDES, INK_COLORS, SHEET_THEMES, SW_STYLES,
+                     WELD_MARK_STYLES, _rng_for, apply_spool_viewport,
+                     draw_cad_clutter, draw_cad_redlines,
                      draw_cyan_iso_pad_background, draw_dashed_continuations,
                      draw_flow_arrows, draw_hard_distractors,
                      draw_insulation_envelope, draw_offset_triangles,
                      draw_pipe_support_symbols, draw_stacked_dim_chains,
-                     draw_styled_weld_symbol, draw_themed_bom_panel,
-                     draw_themed_border, draw_themed_north_arrow,
-                     draw_themed_title_block, ink_rgb, theme_layout_regions)
+                     draw_styled_sw_symbol, draw_styled_weld_symbol,
+                     draw_themed_bom_panel, draw_themed_border,
+                     draw_themed_north_arrow, draw_themed_title_block,
+                     draw_weld_root_gap, ink_rgb, theme_layout_regions)
 from .units import bore_to_nps, coord_to_inch_factor, format_feet_inches, format_nps
 from .welds import (GAP_COUPLING_MAX_INCHES, Weld, component_spools,
                     derive_welds)
@@ -205,6 +207,9 @@ class RenderOptions:
     # production shop drawings).
     show_iso_grid: bool = False
     hide_weld_symbols: bool = False
+    add_weld_gaps: bool = False      # explicit 1/8" / 3/32" / 3mm butt-weld root gap breaks
+    sw_style: str = "classic"        # classic | isogen_cup | ticks | dotless
+    thin_pipe: bool = False          # thinner CAD line width (~0.25-0.32 mm) on main pipe strokes
 
 
 @dataclass
@@ -923,6 +928,7 @@ class _Canvas:
                  dimension_font_scale: float = 1.0, dimension_style: str = "auto",
                  heavy_dim_arrows: bool = False):
         self.line_weight_scale = line_weight_scale
+        self.pipe_weight_scale = 1.0
         self.dimension_font_scale = dimension_font_scale
         self.dimension_style = dimension_style
         self.heavy_dim_arrows = heavy_dim_arrows
@@ -942,14 +948,14 @@ class _Canvas:
         self.dim_extensions: list[tuple[Vec2, Vec2]] = []
 
     def line(self, a: Vec2, b: Vec2, width: float = 0.4, record: bool = True) -> None:
-        self.pdf.set_line_width(width * self.line_weight_scale)
+        self.pdf.set_line_width(width * self.line_weight_scale * self.pipe_weight_scale)
         self.pdf.line(a[0], a[1], b[0], b[1])
         if record:
             self.segments.append((a, b))
 
     def dashed(self, a: Vec2, b: Vec2, width: float = 0.2, dash: float = 1.2,
                record: bool = False) -> None:
-        self.pdf.set_line_width(width * self.line_weight_scale)
+        self.pdf.set_line_width(width * self.line_weight_scale * self.pipe_weight_scale)
         with self.pdf.local_context():
             self.pdf.set_dash_pattern(dash=dash, gap=dash * 0.8)
             self.pdf.line(a[0], a[1], b[0], b[1])
@@ -958,7 +964,7 @@ class _Canvas:
 
     def polyline(self, pts: list[Vec2], width: float = 0.4, close: bool = False,
                  record: bool = True) -> None:
-        self.pdf.set_line_width(width * self.line_weight_scale)
+        self.pdf.set_line_width(width * self.line_weight_scale * self.pipe_weight_scale)
         for p, q in zip(pts, pts[1:]):
             self.pdf.line(p[0], p[1], q[0], q[1])
         if close and len(pts) > 2:
@@ -969,7 +975,7 @@ class _Canvas:
                 self.segments.append((pts[-1], pts[0]))
 
     def circle(self, centre: Vec2, r: float, width: float = 0.3, fill: bool = False) -> None:
-        self.pdf.set_line_width(width * self.line_weight_scale)
+        self.pdf.set_line_width(width * self.line_weight_scale * self.pipe_weight_scale)
         style = "DF" if fill else "D"
         self.pdf.ellipse(centre[0] - r, centre[1] - r, r * 2, r * 2, style=style)
 
@@ -1239,6 +1245,8 @@ def render_pdf(
         raise ValueError(f"ink color must be one of {tuple(INK_COLORS)}")
     if options.weld_mark_style not in WELD_MARK_STYLES:
         raise ValueError(f"weld mark style must be one of {WELD_MARK_STYLES}")
+    if options.sw_style not in SW_STYLES:
+        raise ValueError(f"socket-weld style must be one of {SW_STYLES}")
     if options.dimension_style not in ("auto", "leader"):
         raise ValueError("dimension style must be auto or leader")
     if options.not_to_scale and not (
@@ -1343,22 +1351,29 @@ def render_pdf(
     anchors: dict[int, Vec2] = {}
     materials = doc.materials_descriptions()
     mat_item_codes = doc.materials_item_codes()
-    for idx, (comp, _ref) in enumerate(comps):
-        try:
-            mat_desc = (
-                materials.get(comp.item_code or "")
-                or materials.get(comp.get("MATERIAL-IDENTIFIER") or "")
-            )
-            anchor = _draw_component(canvas, projector, comp, doc,
-                                     flange_face_pts, flange_bar_mm,
-                                     olet_header_pts, olet_branch_conn,
-                                     reducer_runs, planes, flanged_ports,
-                                     mat_desc, cap_orientations)
-        except Exception as exc:  # defensive: a bad record must not kill the sheet
-            warnings.append(f"component {idx} ({comp.type}): not drawn ({exc})")
-            anchor = None
-        if anchor is not None:
-            anchors[idx] = anchor
+    pipe_stroke_scale = 1.0
+    if options.thin_pipe:
+        pipe_stroke_scale = _rng_for(f"{seed_key}:thin_pipe").uniform(0.25, 0.32) / 0.55
+    canvas.pipe_weight_scale = pipe_stroke_scale
+    try:
+        for idx, (comp, _ref) in enumerate(comps):
+            try:
+                mat_desc = (
+                    materials.get(comp.item_code or "")
+                    or materials.get(comp.get("MATERIAL-IDENTIFIER") or "")
+                )
+                anchor = _draw_component(canvas, projector, comp, doc,
+                                         flange_face_pts, flange_bar_mm,
+                                         olet_header_pts, olet_branch_conn,
+                                         reducer_runs, planes, flanged_ports,
+                                         mat_desc, cap_orientations)
+            except Exception as exc:  # defensive: a bad record must not kill the sheet
+                warnings.append(f"component {idx} ({comp.type}): not drawn ({exc})")
+                anchor = None
+            if anchor is not None:
+                anchors[idx] = anchor
+    finally:
+        canvas.pipe_weight_scale = 1.0
 
     # ---- welds (dots only) ------------------------------------------------
     # The numbered balloons are drawn as an overlay layer by the weld-tracking
@@ -1371,21 +1386,78 @@ def render_pdf(
     else:
         welds = derive_welds(doc, detect_ffw=options.detect_ffw,
                              spool_key=options.spool_key)
+    model_tol = geometry.model_tolerance(doc)
     outlet_frames = _olet_outlet_weld_frames(welds, comps, anchors, olet_header_pts,
-                                        projector, geometry.model_tolerance(doc))
+                                        projector, model_tol)
     weld_positions: list[WeldPosition] = []
     weld_dots: list[Vec2] = []
     pipe_ink = (195, 25, 25) if options.color_cad_layers else base_ink
+
+    # Precompute weld page dots and inline run axes when V6 sim weld flags are active
+    raw_dots: list[Vec2] = []
     for weld in welds:
         frame = outlet_frames.get(weld.number)
-        dot = frame[0] if frame and options.not_to_scale else projector.page(weld.xyz)
+        raw_dots.append(frame[0] if frame and options.not_to_scale else projector.page(weld.xyz))
+
+    run_axes: dict[int, Vec2] = {}
+    if options.add_weld_gaps or options.sw_style != "classic":
+        for weld in welds:
+            axis = _weld_run_axis(weld, comps, projector, model_tol)
+            if axis is not None:
+                run_axes[weld.number] = axis
+
+    gapped_welds: set[int] = set()
+    if options.add_weld_gaps and not options.hide_weld_symbols:
+        eligible = [
+            (weld.number, dot)
+            for weld, dot in zip(welds, raw_dots)
+            if weld.joint != "SW" and weld.source != "set-on" and weld.number in run_axes
+        ]
+        if eligible:
+            gap_rng = _rng_for(f"{seed_key}:weld_gaps")
+            gap_rng.shuffle(eligible)
+            target_n = 1 if len(eligible) == 1 else max(
+                1, round(len(eligible) * gap_rng.uniform(0.45, 0.70))
+            )
+            chosen_gap_dots: list[Vec2] = []
+            for wno, wdot in eligible:
+                if len(gapped_welds) >= target_n:
+                    break
+                if all(math.hypot(wdot[0] - cd[0], wdot[1] - cd[1]) >= 7.0
+                       for cd in chosen_gap_dots):
+                    gapped_welds.add(wno)
+                    chosen_gap_dots.append(wdot)
+
+    effective_pipe_w = 0.55 * options.line_weight_scale * pipe_stroke_scale
+    for weld, dot in zip(welds, raw_dots):
+        frame = outlet_frames.get(weld.number)
         weld_dots.append(dot)
         if not options.hide_weld_symbols:
-            canvas.weld_boxes.append((dot[0] - 1.2, dot[1] - 1.2, 2.4, 2.4))
-            _draw_weld_symbol(canvas, projector, weld, dot,
-                              outlet_axes=frame[1:] if frame else None,
-                              style=options.weld_mark_style,
-                              ink=pipe_ink)
+            if weld.number in gapped_welds:
+                canvas.weld_boxes.append((dot[0] - 1.5, dot[1] - 1.5, 3.0, 3.0))
+                along = run_axes[weld.number]
+                ext_dir = _iso_cross_dir(projector, along)
+                draw_weld_root_gap(
+                    canvas,
+                    dot,
+                    along,
+                    ext_dir,
+                    draw_centre,
+                    units_coords=doc.units_coords,
+                    weld_dots=raw_dots,
+                    seed_text=f"{seed_key}:gap:{weld.number}",
+                    ink=pipe_ink,
+                    pipe_width=effective_pipe_w,
+                )
+            else:
+                if not (weld.joint == "SW" and options.sw_style == "dotless"):
+                    canvas.weld_boxes.append((dot[0] - 1.2, dot[1] - 1.2, 2.4, 2.4))
+                _draw_weld_symbol(canvas, projector, weld, dot,
+                                  outlet_axes=frame[1:] if frame else None,
+                                  style=options.weld_mark_style,
+                                  sw_style=options.sw_style,
+                                  run_along=run_axes.get(weld.number),
+                                  ink=pipe_ink)
         nps = format_nps(bore_to_nps(weld.bore, doc.units_bore)) if weld.bore else "?"
         weld_positions.append(WeldPosition(
             number=weld.number, label=weld.label, joint=weld.joint, nps=nps,
@@ -1539,7 +1611,8 @@ def render_pdf(
         draw_cad_clutter(canvas, options.sheet_theme, base_draw_region,
                          anchors, weld_dots, welds, seed_key)
     if options.add_distractors:
-        draw_hard_distractors(canvas, base_draw_region, bom_rect, weld_dots, seed_key)
+        draw_hard_distractors(canvas, base_draw_region, bom_rect, weld_dots,
+                              seed_key, proj=projector, comps=comps)
     if options.add_redlines:
         draw_cad_redlines(canvas, base_draw_region, weld_dots, seed_key)
 
@@ -3321,9 +3394,60 @@ _SW_SPINE_MM = 2.6      # across the run: the socket shoulder
 _SW_ARM_MM = 1.3        # along the run: the socket depth
 
 
+def _weld_run_axis(weld: Weld, comps: list[tuple[Component, str]],
+                   proj: Projector, tol: float) -> Vec2 | None:
+    """Unit 2D page direction of the piping centerline passing through ``weld``."""
+    wpt = weld.xyz
+    near_tol = tol * 4.0
+    best: tuple[int, float, Vec2] | None = None
+    for comp, _ref in comps:
+        cls = classify(comp.type)
+        if cls in ("WELD", "BOLT", "GASKET", "SUPPORT", "MESSAGE", "CONNECTION"):
+            continue
+        eps = [p.xyz for p in comp.end_points]
+        cps = [p.xyz for p in comp.centre_points]
+        b1s = [p.xyz for p in comp.branch1_points]
+        segs: list[tuple[Vec3, Vec3]] = []
+        if cls == "ELBOW" and len(eps) >= 2 and cps:
+            segs.append((eps[0], cps[0]))
+            segs.append((eps[1], cps[0]))
+        elif cls == "TEE":
+            if len(eps) >= 2:
+                segs.append((eps[0], eps[1]))
+            centre = cps[0] if cps else (geometry.midpoint(eps[0], eps[1]) if len(eps) >= 2 else None)
+            if centre is not None:
+                for br in b1s:
+                    segs.append((centre, br))
+        elif len(eps) >= 2:
+            segs.append((eps[0], eps[1]))
+        elif cps and b1s:
+            segs.append((cps[0], b1s[0]))
+
+        # Prefer PIPE segments (rank 0) over fittings (rank 1)
+        rank = 0 if cls == "PIPE" else 1
+        for a, b in segs:
+            if geometry.dist(a, wpt) <= near_tol:
+                pa, pb = proj.page(a), proj.page(b)
+            elif geometry.dist(b, wpt) <= near_tol:
+                pa, pb = proj.page(b), proj.page(a)
+            else:
+                continue
+            v = _v2_sub(pb, pa)
+            vlen = _v2_len(v)
+            if vlen < 1.0:
+                continue
+            unit = (v[0] / vlen, v[1] / vlen)
+            cand = (rank, -vlen, unit)
+            if best is None or cand < best:
+                best = cand
+    return best[2] if best is not None else None
+
+
 def _draw_weld_symbol(canvas: _Canvas, proj: Projector, weld: Weld,
                       dot: Vec2, *, outlet_axes: tuple[Vec2, Vec2] | None = None,
                       style: str = "default",
+                      sw_style: str = "classic",
+                      run_along: Vec2 | None = None,
                       ink: tuple[int, int, int] = (0, 0, 0)) -> None:
     """The symbol for one weld, chosen by joint type and optional mark style.
 
@@ -3339,9 +3463,28 @@ def _draw_weld_symbol(canvas: _Canvas, proj: Projector, weld: Weld,
     and letting them into ``canvas.segments`` would start perturbing
     dimension placement on drawings that are otherwise unchanged.
     """
-    if style != "default":
+    if weld.joint == "SW" and sw_style != "classic":
         along: Vec2 | None = None
         across: Vec2 | None = None
+        if outlet_axes is not None:
+            along, across = outlet_axes
+        elif weld.insert_toward is not None:
+            cand = _v2_norm(_v2_sub(proj.page(weld.insert_toward), dot))
+            if cand != (0.0, 0.0):
+                along = cand
+                across = _iso_cross_dir(proj, along)
+        if along is None and run_along is not None:
+            along = run_along
+            across = _iso_cross_dir(proj, along)
+        if along is None:
+            along = (1.0, 0.0)
+            across = (0.0, 1.0)
+        if draw_styled_sw_symbol(canvas, sw_style, dot, along, across, ink=ink):
+            return
+
+    if style != "default":
+        along = None
+        across = None
         if outlet_axes is not None:
             along, across = outlet_axes
         elif weld.insert_toward is not None:

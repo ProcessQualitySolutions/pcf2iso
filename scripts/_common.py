@@ -228,6 +228,16 @@ def add_render_style_flags(parser: argparse.ArgumentParser) -> None:
     sim.add_argument("--spool-offset-y", dest="spool_offset_y", type=float, metavar="FRAC",
                      help=argparse.SUPPRESS)
 
+    sim.add_argument("--sim-weld-gaps", dest="add_weld_gaps", action="store_true", default=None,
+                     help="draw explicit 1/8\" / 3/32\" / 3mm butt-weld root gap breaks and dimension callouts (preserving 1 weld per gap)")
+
+    sim.add_argument("--sim-sw-style", dest="sw_style",
+                     choices=("classic", "isogen_cup", "ticks", "dotless"), default=None,
+                     help="socket-weld symbol style: classic (default), isogen_cup, ticks, or dotless")
+
+    sim.add_argument("--sim-thin-pipe", dest="thin_pipe", action="store_true", default=None,
+                     help="render main process pipe strokes with thinner CAD line width (~0.25-0.32 mm)")
+
 
 def render_style_overrides(args: argparse.Namespace) -> dict:
     keys = ("line_weight_scale", "dimension_font_scale", "dimension_style",
@@ -237,6 +247,7 @@ def render_style_overrides(args: argparse.Namespace) -> dict:
             "add_insulation", "add_offset_triangles", "heavy_dim_arrows", "blank_bom",
             "add_distractors", "add_redlines",
             "show_iso_grid", "hide_weld_symbols",
+            "add_weld_gaps", "sw_style", "thin_pipe",
             "spool_scale", "spool_offset_x", "spool_offset_y")
     out = {key: getattr(args, key) for key in keys if getattr(args, key, None) is not None}
     if getattr(args, "hide_cut_table", None):
