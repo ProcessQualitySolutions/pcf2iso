@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import random
 from datetime import date as _date
 from pathlib import Path
@@ -36,12 +37,213 @@ SHEET_THEMES: tuple[str, ...] = (
 )
 WELD_MARK_STYLES: tuple[str, ...] = ("default", "small_dot", "tick", "square", "x_mark")
 SW_STYLES: tuple[str, ...] = ("classic", "isogen_cup", "ticks", "dotless")
+FONT_STYLES: tuple[str, ...] = ("helvetica", "shx_cad", "hand_draft", "condensed")
+PIPE_SUPPORT_STYLES: tuple[str, ...] = (
+    "twin_bar", "t_shoe", "ubolt_guide", "trunnion", "clevis_hanger",
+)
+FLOW_ARROW_STYLES: tuple[str, ...] = (
+    "tiny_inline", "bold_inline", "open_chevron", "offset_parallel", "slim_leadered",
+)
 BOM_SIDES: tuple[str, ...] = ("right", "left")
 INK_COLORS: dict[str, tuple[int, int, int]] = {
     "black": (0, 0, 0),
     "red": (205, 20, 20),
     "crimson": (165, 18, 35),
 }
+
+
+def _default_font_dirs() -> tuple[Path, ...]:
+    dirs: list[Path] = []
+    windir = os.environ.get("WINDIR")
+    if windir:
+        dirs.append(Path(windir) / "Fonts")
+    for p in (
+        Path(r"C:\Windows\Fonts"),
+        Path("/usr/share/fonts/truetype"),
+        Path("/usr/share/fonts"),
+        Path("/Library/Fonts"),
+        Path("/System/Library/Fonts"),
+    ):
+        if p not in dirs:
+            dirs.append(p)
+    return tuple(dirs)
+
+
+def _find_ttf_file(candidates: tuple[str, ...], dirs: tuple[Path, ...]) -> Path | None:
+    """Locate the first existing TTF matching any candidate filename (case-insensitive)."""
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for name in candidates:
+            direct = d / name
+            if direct.is_file():
+                return direct
+        # Fallback case-insensitive scan of top-level directory entries
+        lower_targets = {n.lower(): n for n in candidates}
+        try:
+            by_lower = {entry.name.lower(): entry for entry in d.iterdir() if entry.is_file()}
+        except OSError:
+            continue
+        for name in candidates:
+            hit = by_lower.get(name.lower())
+            if hit is not None:
+                return hit
+    return None
+
+
+def configure_pdf_font_style(
+    pdf: Any,
+    font_style: str,
+    *,
+    font_dirs: tuple[Path, ...] | None = None,
+) -> dict[str, Any]:
+    """Configure an fpdf2 ``FPDF`` instance for an opt-in V7 ``--sim-font-style``.
+
+    When ``font_style == "helvetica"``, leaves ``pdf`` 100% untouched so
+    default production rendering has zero overhead and zero output delta.
+    Otherwise registers the chosen Windows/system TTF once per PDF (or falls
+    back cleanly to standard core PDF fonts if TTFs are unavailable, e.g. on
+    Linux CI) and maps ``Helvetica`` / ``Courier`` ``set_font`` calls onto it.
+    """
+    if font_style not in FONT_STYLES:
+        raise ValueError(f"font style must be one of {FONT_STYLES}")
+    if font_style == "helvetica":
+        return {"style": "helvetica", "family": "Helvetica", "used_ttf": False, "ttf_path": None}
+
+    dirs = _default_font_dirs() if font_dirs is None else tuple(font_dirs)
+
+    if font_style == "shx_cad":
+        reg = _find_ttf_file(
+            ("consola.ttf", "Consola.ttf", "DejaVuSansMono.ttf", "LiberationMono-Regular.ttf"),
+            dirs,
+        )
+        bold = _find_ttf_file(
+            ("consolab.ttf", "Consolab.ttf", "DejaVuSansMono-Bold.ttf", "LiberationMono-Bold.ttf"),
+            dirs,
+        ) or reg
+        ital = _find_ttf_file(
+            ("consolai.ttf", "Consolai.ttf", "DejaVuSansMono-Oblique.ttf"),
+            dirs,
+        ) or reg
+        bold_ital = _find_ttf_file(
+            ("consolaz.ttf", "Consolaz.ttf", "DejaVuSansMono-BoldOblique.ttf"),
+            dirs,
+        ) or bold or reg
+        fallback_family = "Courier"
+        fallback_force_italic = False
+        size_scale = 0.92
+        uppercase = True
+    elif font_style == "condensed":
+        reg = _find_ttf_file(
+            ("ARIALN.TTF", "arialn.ttf", "ArialNarrow.ttf", "LiberationSansNarrow-Regular.ttf"),
+            dirs,
+        )
+        bold = _find_ttf_file(
+            ("ARIALNB.TTF", "arialnb.ttf", "ArialNarrow-Bold.ttf", "LiberationSansNarrow-Bold.ttf"),
+            dirs,
+        ) or reg
+        ital = _find_ttf_file(
+            ("ARIALNI.TTF", "arialni.ttf", "ArialNarrow-Italic.ttf"),
+            dirs,
+        ) or reg
+        bold_ital = _find_ttf_file(
+            ("ARIALNBI.TTF", "arialnbi.ttf", "ArialNarrow-BoldItalic.ttf"),
+            dirs,
+        ) or bold or reg
+        fallback_family = "Helvetica"
+        fallback_force_italic = False
+        size_scale = 1.0
+        uppercase = False
+    else:  # hand_draft
+        reg = _find_ttf_file(
+            ("Inkfree.ttf", "inkfree.ttf", "segoepr.ttf", "Segoepr.ttf"),
+            dirs,
+        )
+        if reg is not None and reg.name.lower().startswith("segoepr"):
+            bold = _find_ttf_file(("segoeprb.ttf", "Segoeprb.ttf"), dirs) or reg
+        else:
+            bold = reg
+        ital = reg
+        bold_ital = bold
+        fallback_family = "Courier"
+        fallback_force_italic = True
+        size_scale = 0.95
+        uppercase = False
+
+    target_family = fallback_family
+    used_ttf = False
+    if reg is not None:
+        custom_family = f"v7_{font_style}"
+        try:
+            pdf.add_font(custom_family, "", str(reg))
+            pdf.add_font(custom_family, "B", str(bold or reg))
+            pdf.add_font(custom_family, "I", str(ital or reg))
+            pdf.add_font(custom_family, "BI", str(bold_ital or bold or reg))
+            target_family = custom_family
+            used_ttf = True
+        except Exception:
+            target_family = fallback_family
+            used_ttf = False
+
+    orig_set_font = pdf.set_font
+    orig_text = pdf.text
+    orig_get_string_width = pdf.get_string_width
+
+    _mapped_families = {"", "helvetica", "courier", "arial"}
+
+    def _clean_text(raw: Any) -> str:
+        s = "" if raw is None else str(raw)
+        if uppercase:
+            s = s.upper()
+        if not used_ttf:
+            s = (
+                s.replace("\u2014", "-")
+                .replace("\u2013", "-")
+                .replace("\u2026", "...")
+                .replace("\u2022", "*")
+                .replace("\u25b2", "^")
+                .replace("\u25bc", "v")
+            )
+            s = s.encode("latin-1", "replace").decode("latin-1")
+        else:
+            # Strip control characters that have no printable glyph in TTFs
+            s = "".join(ch if (ord(ch) >= 32 or ch == "\t") else " " for ch in s)
+        return s
+
+    def _wrapped_set_font(family=None, style="", size=0):
+        fam_key = str(family or "").strip().lower()
+        out_fam = target_family if fam_key in _mapped_families else family
+        st = str(style or "").upper()
+        has_b = "B" in st
+        has_i = "I" in st or (not used_ttf and fallback_force_italic)
+        has_u = "U" in st
+        out_style = ("B" if has_b else "") + ("I" if has_i else "") + ("U" if has_u else "")
+        out_size = (size * size_scale) if (size and out_fam == target_family) else size
+        return orig_set_font(out_fam, style=out_style, size=out_size)
+
+    def _wrapped_text(x, y, text="", **kwargs):
+        if "txt" in kwargs:
+            kwargs["txt"] = _clean_text(kwargs["txt"])
+            return orig_text(x, y, **kwargs)
+        return orig_text(x, y, _clean_text(text), **kwargs)
+
+    def _wrapped_get_string_width(s, *args, **kwargs):
+        return orig_get_string_width(_clean_text(s), *args, **kwargs)
+
+    pdf.set_font = _wrapped_set_font
+    pdf.text = _wrapped_text
+    pdf.get_string_width = _wrapped_get_string_width
+
+    info = {
+        "style": font_style,
+        "family": target_family,
+        "used_ttf": used_ttf,
+        "ttf_path": str(reg) if (used_ttf and reg is not None) else None,
+        "uppercase": uppercase,
+        "size_scale": size_scale,
+    }
+    pdf._v7_font_info = info
+    return info
 
 
 def ink_rgb(ink_color: str) -> tuple[int, int, int]:
@@ -381,6 +583,35 @@ def _classify_bom_section(row: dict[str, Any]) -> str:
     return "FITTINGS"
 
 
+def _split_shop_field_bom_rows(
+    rows: list[dict[str, Any]],
+    rng: random.Random,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    """Deterministically partition real BOM rows across SHOP and FIELD sections.
+
+    Mirrors real refinery / EPC isometrics (Marathon, Fluor, Consumers):
+      - ~15% field-erected sheets: ALL welded fittings under FIELD MATERIAL / ERECTION ITEMS
+      - ~55% split sheets: ~35-55% of real rows in SHOP and ~45-65% in FIELD
+      - ~30% shop-only sheets: all real rows in SHOP (bolts/gaskets/supports in FIELD)
+
+    Every input row appears in EXACTLY one of ``shop_rows`` or ``field_rows``
+    (ZERO rows dropped).
+    """
+    if len(rows) < 3:
+        return list(rows), [], "shop_only"
+    roll = rng.random()
+    if roll < 0.15:
+        return [], list(rows), "field_only"
+    if roll < 0.70:
+        frac = rng.uniform(0.35, 0.55)
+        n_shop = max(1, min(len(rows) - 1, round(len(rows) * frac)))
+        shop_idx = set(rng.sample(range(len(rows)), n_shop))
+        shop_rows = [r for i, r in enumerate(rows) if i in shop_idx]
+        field_rows = [r for i, r in enumerate(rows) if i not in shop_idx]
+        return shop_rows, field_rows, "split"
+    return list(rows), [], "shop_only"
+
+
 def draw_themed_bom_panel(
     canvas: Any,
     theme: str,
@@ -407,84 +638,112 @@ def draw_themed_bom_panel(
 
     rows = [] if blank_bom else sorted(bom_rows.values(), key=_item_key)
     truncated = False
+    max_num_item = max(
+        (int(str(r.get("item"))) for r in rows if str(r.get("item", "")).isdigit()),
+        default=len(rows),
+    )
 
     if theme == "isogen":
-        # Borderless Courier monospace SHOP MATERIAL + FIELD MATERIAL tables
-        cursor = y + 3.5
-        pdf.set_font("Courier", style="B", size=6.2)
-        pdf.text(x + w * 0.28, cursor, "SHOP MATERIAL")
-        pdf.set_line_width(0.2)
-        pdf.line(x + w * 0.28, cursor + 0.8, x + w * 0.28 + 20.0, cursor + 0.8)
-        cursor += 4.2
+        # Borderless Courier monospace SHOP MATERIAL + FIELD MATERIAL / ERECTION ITEMS tables
+        shop_rows, field_real_rows, split_mode = (
+            ([], [], "shop_only") if blank_bom else _split_shop_field_bom_rows(rows, rng)
+        )
+        field_title = rng.choice(["FIELD MATERIAL", "FIELD MATERIAL", "ERECTION ITEMS"])
 
+        cursor = y + 3.5
         c_pt = x + 1.0
         c_cat = x + 7.5
         c_desc = x + 16.5
         c_sz = x + w - 34.0
         c_code = x + w - 23.0
         c_qty = x + w - 9.5
+        max_body_y = y + h - 14.5
 
-        pdf.set_font("Courier", size=4.8)
-        pdf.text(c_pt, cursor, "PT")
-        pdf.text(c_cat, cursor, "FAB")
-        pdf.text(c_desc, cursor, "COMPONENT DESCRIPTION")
-        pdf.text(c_sz, cursor, "SIZE")
-        pdf.text(c_code, cursor, "ITEM CODE")
-        pdf.text(c_qty, cursor, "QTY")
-        cursor += 2.2
-        pdf.text(c_pt, cursor, "NO")
-        pdf.text(c_cat, cursor, "CAT")
-        pdf.text(c_sz, cursor, "(IN)")
-        cursor += 1.2
-        pdf.line(x + 0.5, cursor, x + w - 1.0, cursor)
-        cursor += 2.8
-
-        grouped: dict[str, list[dict[str, Any]]] = {}
-        for r in rows:
-            grouped.setdefault(_classify_bom_section(r), []).append(r)
-
-        for sec in ("PIPE", "FITTINGS", "FLANGES", "VALVES"):
-            sec_rows = grouped.get(sec)
-            if not sec_rows:
-                continue
-            if cursor > y + h - 38.0:
-                truncated = True
-                break
-            pdf.set_font("Courier", style="B", size=5.2)
-            pdf.text(c_desc, cursor, sec)
-            cursor += 2.8
-            pdf.set_font("Courier", size=5.0)
-            for r in sec_rows:
-                if cursor > y + h - 36.0:
-                    truncated = True
-                    break
-                qty = format_feet_inches(r["length_in"]) if r["class"] == "PIPE" else str(r["qty"])
-                icode = f"{rng.randint(510000, 599999)}"
-                pdf.text(c_pt, cursor, str(r["item"])[:4])
-                pdf.text(c_cat, cursor, "S01")
-                pdf.text(c_desc, cursor, _fit(pdf, r["description"].upper(), c_sz - c_desc - 2.0))
-                pdf.text(c_sz, cursor, str(r["nps"])[:6])
-                pdf.text(c_code, cursor, icode)
-                pdf.text(c_qty, cursor, qty[:8])
-                cursor += 3.0
-            cursor += 1.2
-
-        # Realistic FIELD MATERIAL section below (gaskets / bolts / supports)
-        if cursor < y + h - 24.0:
-            cursor += 3.0
+        def _isogen_table_hdr(title: str) -> None:
+            nonlocal cursor
             pdf.set_font("Courier", style="B", size=6.2)
-            pdf.text(x + w * 0.28, cursor, "FIELD MATERIAL")
-            pdf.line(x + w * 0.28, cursor + 0.8, x + w * 0.28 + 21.5, cursor + 0.8)
+            tw_t = pdf.get_string_width(title)
+            pdf.text(x + w * 0.28, cursor, title)
+            pdf.set_line_width(0.2)
+            pdf.line(x + w * 0.28, cursor + 0.8, x + w * 0.28 + max(18.0, tw_t), cursor + 0.8)
             cursor += 4.2
             pdf.set_font("Courier", size=4.8)
-            pdf.text(c_pt, cursor, "PT NO")
+            pdf.text(c_pt, cursor, "PT")
+            pdf.text(c_cat, cursor, "FAB")
             pdf.text(c_desc, cursor, "COMPONENT DESCRIPTION")
             pdf.text(c_sz, cursor, "SIZE")
+            pdf.text(c_code, cursor, "ITEM CODE")
             pdf.text(c_qty, cursor, "QTY")
+            cursor += 2.2
+            pdf.text(c_pt, cursor, "NO")
+            pdf.text(c_cat, cursor, "CAT")
+            pdf.text(c_sz, cursor, "(IN)")
             cursor += 1.2
             pdf.line(x + 0.5, cursor, x + w - 1.0, cursor)
-            cursor += 3.0
-            next_id = len(rows) + 1
+            cursor += 2.8
+
+        def _isogen_section_height(sec_list: list[dict[str, Any]]) -> float:
+            if not sec_list:
+                return 0.0
+            secs = {_classify_bom_section(r) for r in sec_list}
+            return len(sec_list) * 3.0 + len(secs) * 4.0
+
+        def _draw_isogen_real_rows(
+            sec_list: list[dict[str, Any]], cat_code: str, limit_y: float
+        ) -> bool:
+            nonlocal cursor
+            hit_limit = False
+            grouped: dict[str, list[dict[str, Any]]] = {}
+            for r in sec_list:
+                grouped.setdefault(_classify_bom_section(r), []).append(r)
+            for sec in ("PIPE", "FITTINGS", "FLANGES", "VALVES", "GASKETS", "BOLTS"):
+                sec_rows = grouped.get(sec)
+                if not sec_rows:
+                    continue
+                if cursor + 5.8 > limit_y:
+                    hit_limit = True
+                    break
+                pdf.set_font("Courier", style="B", size=5.2)
+                pdf.text(c_desc, cursor, sec)
+                cursor += 2.8
+                pdf.set_font("Courier", size=5.0)
+                for r in sec_rows:
+                    if cursor + 3.0 > limit_y:
+                        hit_limit = True
+                        break
+                    qty = format_feet_inches(r["length_in"]) if r["class"] == "PIPE" else str(r["qty"])
+                    icode = f"{rng.randint(510000, 599999)}"
+                    pdf.text(c_pt, cursor, str(r["item"])[:4])
+                    pdf.text(c_cat, cursor, cat_code)
+                    pdf.text(c_desc, cursor, _fit(pdf, r["description"].upper(), c_sz - c_desc - 2.0))
+                    pdf.text(c_sz, cursor, str(r["nps"])[:6])
+                    pdf.text(c_code, cursor, icode)
+                    pdf.text(c_qty, cursor, qty[:8])
+                    cursor += 3.0
+                cursor += 1.2
+            return hit_limit
+
+        # 1) SHOP MATERIAL section (omitted on pure field-erected sheets so FIELD MATERIAL fills the top)
+        if split_mode != "field_only":
+            _isogen_table_hdr("SHOP MATERIAL")
+            reserve_field_h = (
+                (15.0 + _isogen_section_height(field_real_rows)) if field_real_rows else 22.0
+            )
+            shop_limit_y = max(cursor + 12.0, max_body_y - reserve_field_h)
+            if _draw_isogen_real_rows(shop_rows, "S01", shop_limit_y):
+                truncated = True
+
+        # 2) FIELD MATERIAL / ERECTION ITEMS section (real welded fittings FIRST, then bolts/gaskets/supports)
+        if split_mode == "field_only" or field_real_rows or cursor < max_body_y - 18.0:
+            if split_mode != "field_only":
+                cursor += 2.6
+            _isogen_table_hdr(field_title)
+            if field_real_rows:
+                if _draw_isogen_real_rows(field_real_rows, "FLD", max_body_y):
+                    truncated = True
+
+            # Append synthetic field fasteners/gaskets/supports only in remaining room
+            next_id = max_num_item + 1
             nps0 = str(rows[0]["nps"]) if rows else "2"
             field_items = [
                 (next_id, "GASKET 150# 304SS SP WND GRAPHITE", nps0, "2"),
@@ -498,16 +757,22 @@ def draw_themed_bom_panel(
                     (next_id + 2, "PLUG VALVE - CL 300 RF FLANGED, 2-WAY", nps0, str(rng.choice([1, 2]))),
                     (next_id + 3, "PIPE SHOE / GUIDE SUPPORT - CS A36", nps0, str(rng.choice([2, 3]))),
                 ]
-            pdf.set_font("Courier", size=4.9)
-            for pid, fdesc, fsz, fqty in field_items:
-                if cursor > y + h - 14.0:
-                    break
-                pdf.text(c_pt, cursor, str(pid))
-                pdf.text(c_cat, cursor, "FAS")
-                pdf.text(c_desc, cursor, _fit(pdf, fdesc, c_sz - c_desc - 2.0))
-                pdf.text(c_sz, cursor, fsz)
-                pdf.text(c_qty, cursor, fqty)
-                cursor += 3.0
+            if cursor + 5.5 <= max_body_y:
+                if field_real_rows:
+                    pdf.set_font("Courier", style="B", size=5.2)
+                    pdf.text(c_desc, cursor, "BOLTS / GASKETS / SUPPORTS")
+                    cursor += 2.8
+                pdf.set_font("Courier", size=4.9)
+                for pid, fdesc, fsz, fqty in field_items:
+                    if cursor + 3.0 > max_body_y:
+                        break
+                    pdf.text(c_pt, cursor, str(pid))
+                    pdf.text(c_cat, cursor, "FAS")
+                    pdf.text(c_desc, cursor, _fit(pdf, fdesc, c_sz - c_desc - 2.0))
+                    pdf.text(c_sz, cursor, fsz)
+                    pdf.text(c_code, cursor, f"{rng.randint(610000, 699999)}")
+                    pdf.text(c_qty, cursor, fqty)
+                    cursor += 3.0
 
         # Priority / Turnaround boxes near bottom-right above title block
         box_y = y + h - 12.0
@@ -519,51 +784,27 @@ def draw_themed_bom_panel(
         pdf.text(x + 5.0 + w * 0.44, box_y + 6.0, f"PRE {rng.choice(['2025', '2026', '2027'])} T/A")
 
     elif theme == "refinery_ta":
-        # Heavy boxed FABRICATION ITEMS + FIELD ITEMS grid tables
+        # Heavy boxed FABRICATION ITEMS + FIELD MATERIAL / ERECTION ITEMS grid tables
+        shop_rows, field_real_rows, split_mode = (
+            ([], [], "shop_only") if blank_bom else _split_shop_field_bom_rows(rows, rng)
+        )
+        field_title = rng.choice(["FIELD MATERIAL", "ERECTION ITEMS", "FIELD ITEMS"])
+
         cursor = y + 2.0
         col_ws = [w * 0.11, w * 0.12, w * 0.13, w * 0.64]
         col_xs = [x, x + col_ws[0], x + col_ws[0] + col_ws[1], x + col_ws[0] + col_ws[1] + col_ws[2]]
-
-        pdf.set_line_width(0.45)
-        pdf.rect(x, cursor, w, 5.5)
-        pdf.set_font("Helvetica", style="B", size=7.2)
-        tw = pdf.get_string_width("FABRICATION ITEMS")
-        pdf.text(x + (w - tw) / 2.0, cursor + 3.9, "FABRICATION ITEMS")
-        cursor += 5.5
-
-        pdf.set_line_width(0.3)
         hdr_h = 4.6
-        pdf.rect(x, cursor, w, hdr_h)
-        pdf.set_font("Helvetica", style="B", size=5.5)
-        for cx, cw, htxt in zip(col_xs, col_ws, ("ID", "QTY", "ND", "DESCRIPTION")):
-            pdf.line(cx, cursor, cx, cursor + hdr_h)
-            pdf.text(cx + 1.5, cursor + 3.2, htxt)
-        cursor += hdr_h
+        # Slightly tighten row height on dense BOMs so zero real rows drop
+        row_h = 3.8 if len(rows) > 16 else 4.4
+        max_table_y = y + h - 27.5
 
-        row_h = 4.4
-        pdf.set_font("Helvetica", size=5.1)
-        for r in rows:
-            if cursor + row_h > y + h - 42.0:
-                truncated = True
-                break
-            qty = format_feet_inches(r["length_in"]) if r["class"] == "PIPE" else str(r["qty"])
-            pdf.rect(x, cursor, w, row_h)
-            for cx in col_xs[1:]:
-                pdf.line(cx, cursor, cx, cursor + row_h)
-            pdf.text(col_xs[0] + 1.5, cursor + 3.0, str(r["item"])[:5])
-            pdf.text(col_xs[1] + 1.5, cursor + 3.0, qty[:8])
-            pdf.text(col_xs[2] + 1.5, cursor + 3.0, f'{r["nps"]}"'[:6])
-            pdf.text(col_xs[3] + 1.5, cursor + 3.0, _fit(pdf, r["description"].upper(), col_ws[3] - 3.0))
-            cursor += row_h
-
-        # FIELD ITEMS boxed table
-        cursor += 5.5
-        if cursor < y + h - 28.0:
+        def _draw_ta_table_header(title: str) -> None:
+            nonlocal cursor
             pdf.set_line_width(0.45)
             pdf.rect(x, cursor, w, 5.5)
             pdf.set_font("Helvetica", style="B", size=7.2)
-            tw = pdf.get_string_width("FIELD ITEMS")
-            pdf.text(x + (w - tw) / 2.0, cursor + 3.9, "FIELD ITEMS")
+            tw_t = pdf.get_string_width(title)
+            pdf.text(x + (w - tw_t) / 2.0, cursor + 3.9, title)
             cursor += 5.5
             pdf.set_line_width(0.3)
             pdf.rect(x, cursor, w, hdr_h)
@@ -572,6 +813,44 @@ def draw_themed_bom_panel(
                 pdf.line(cx, cursor, cx, cursor + hdr_h)
                 pdf.text(cx + 1.5, cursor + 3.2, htxt)
             cursor += hdr_h
+
+        def _draw_ta_real_rows(row_list: list[dict[str, Any]], limit_y: float) -> bool:
+            nonlocal cursor
+            hit_limit = False
+            pdf.set_font("Helvetica", size=5.1)
+            for r in row_list:
+                if cursor + row_h > limit_y:
+                    hit_limit = True
+                    break
+                qty = format_feet_inches(r["length_in"]) if r["class"] == "PIPE" else str(r["qty"])
+                pdf.rect(x, cursor, w, row_h)
+                for cx in col_xs[1:]:
+                    pdf.line(cx, cursor, cx, cursor + row_h)
+                pdf.text(col_xs[0] + 1.5, cursor + row_h * 0.68, str(r["item"])[:5])
+                pdf.text(col_xs[1] + 1.5, cursor + row_h * 0.68, qty[:8])
+                pdf.text(col_xs[2] + 1.5, cursor + row_h * 0.68, f'{r["nps"]}"'[:6])
+                pdf.text(col_xs[3] + 1.5, cursor + row_h * 0.68, _fit(pdf, r["description"].upper(), col_ws[3] - 3.0))
+                cursor += row_h
+            return hit_limit
+
+        # 1) FABRICATION ITEMS (omitted on pure field-erected sheets)
+        if split_mode != "field_only":
+            _draw_ta_table_header("FABRICATION ITEMS")
+            reserve_field_h = (
+                (15.5 + len(field_real_rows) * row_h) if field_real_rows else 22.0
+            )
+            shop_limit_y = max(cursor + row_h * 2.0, max_table_y - reserve_field_h)
+            if _draw_ta_real_rows(shop_rows, shop_limit_y):
+                truncated = True
+            cursor += 5.0
+
+        # 2) FIELD MATERIAL / ERECTION ITEMS boxed table (real welded fittings FIRST)
+        if split_mode == "field_only" or field_real_rows or cursor + 14.0 < max_table_y:
+            _draw_ta_table_header(field_title)
+            if field_real_rows:
+                if _draw_ta_real_rows(field_real_rows, max_table_y):
+                    truncated = True
+
             pdf.set_font("Helvetica", size=5.0)
             nps0 = str(rows[0]["nps"]) if rows else "4"
             ta_field_rows = [
@@ -585,16 +864,16 @@ def draw_themed_bom_panel(
                     ("2", f'{nps0}"', "PLUG VALVE - CL 300 RF FLANGED, FURNISHED BY OWNER"),
                     ("1", f'{nps0}"', "MAGNETIC GAGE ASSEMBLY, CL 300 RF, FLANGED"),
                 ]
-            for idx_f, (fqty, fnd, fdesc) in enumerate(ta_field_rows, start=len(rows) + 1):
-                if cursor + row_h > y + h - 20.0:
+            for idx_f, (fqty, fnd, fdesc) in enumerate(ta_field_rows, start=max_num_item + 1):
+                if cursor + row_h > max_table_y:
                     break
                 pdf.rect(x, cursor, w, row_h)
                 for cx in col_xs[1:]:
                     pdf.line(cx, cursor, cx, cursor + row_h)
-                pdf.text(col_xs[0] + 1.5, cursor + 3.0, str(idx_f))
-                pdf.text(col_xs[1] + 1.5, cursor + 3.0, fqty)
-                pdf.text(col_xs[2] + 1.5, cursor + 3.0, fnd)
-                pdf.text(col_xs[3] + 1.5, cursor + 3.0, _fit(pdf, fdesc, col_ws[3] - 3.0))
+                pdf.text(col_xs[0] + 1.5, cursor + row_h * 0.68, str(idx_f))
+                pdf.text(col_xs[1] + 1.5, cursor + row_h * 0.68, fqty)
+                pdf.text(col_xs[2] + 1.5, cursor + row_h * 0.68, fnd)
+                pdf.text(col_xs[3] + 1.5, cursor + row_h * 0.68, _fit(pdf, fdesc, col_ws[3] - 3.0))
                 cursor += row_h
 
         # Right-side NOTES + boxed Turnaround stamp at bottom of BOM column
@@ -741,15 +1020,21 @@ def draw_themed_bom_panel(
         pdf.text(hx, y + h * 0.55, "ISOMETRIC")
         pdf.text(hx, y + h * 0.55 + 5.0, "SKETCH PAD")
         pdf.set_text_color(35, 35, 40)
-        pdf.set_font("Courier", style="BI", size=7.2)
-        ly = y + 22.0
-        for r in rows[:6]:
+        compact_hand_bom = len(rows) > 7
+        pdf.set_font("Courier", style="BI", size=5.8 if compact_hand_bom else 7.2)
+        ly = y + (16.0 if compact_hand_bom else 22.0)
+        step_y = 5.0 if compact_hand_bom else 7.5
+        max_w = 56.0 if compact_hand_bom else 48.0
+        for r in rows[:16]:
+            if ly > y + h - 14.0:
+                truncated = True
+                break
             qtxt = f"({r['qty']})" if r["class"] != "PIPE" else format_feet_inches(r["length_in"])
-            pdf.text(8.0, ly, _fit(pdf, f"{qtxt} {r['nps']}\" {r['description']}", 48.0))
-            ly += 7.5
+            pdf.text(8.0, ly, _fit(pdf, f"{qtxt} {r['nps']}\" {r['description']}", max_w))
+            ly += step_y
         fw_cnt = sum(1 for ww in welds if str(getattr(ww, "label", "")).upper() in ("FW", "FFW"))
         if fw_cnt:
-            pdf.text(8.0, ly + 4.0, f"({fw_cnt}) FW")
+            pdf.text(8.0, ly + 3.0, f"({fw_cnt}) FW")
 
     # Optional weld summary footer (ONLY if show_weld_summary=True)
     if show_weld_summary and welds:
@@ -1269,111 +1554,396 @@ def draw_pipe_support_symbols(
     weld_dots: list[tuple[float, float]],
     draw_region: tuple[float, float, float, float],
     seed_text: str,
-) -> None:
-    """Draw 2-5 realistic NON-WELD pipe-support symbols directly on straight pipe runs.
+) -> list[str]:
+    """Draw 2-5 realistic NON-WELD pipe-support symbols directly on straight pipe runs & elbows.
 
-    Covers all four real industrial support classes so specialist models learn
-    to reject every one of them:
-      - ``SS``  Sliding shoe (inverted V-triangle under pipe + tag box)
-      - ``GS``  Guided support (shoe + twin perpendicular guide bars straddling pipe + SST/GS box + [4] BOM square)
-      - ``AS``  Anchor (bold cross-ticks straddling pipe + AS box)
-      - ``HGR`` Clevis / spring hanger (clamp bar + vertical rod + ring + tag)
+    Mixes all 5 authentic industrial support styles (EVERY ONE produces 0 welds):
+      1. ``twin_bar``      Twin parallel perpendicular bars (``||``) straddling pipe
+                           (SW-coupling lookalike!) ALWAYS paired with a support leader + tag box
+      2. ``t_shoe``        Underside triangular / T-shoe saddle bracket (``PIPE SHOE``, ``PS-07-14``)
+      3. ``ubolt_guide``   Circle/loop U-bolt guide + directional arrow (``U-BOLT GUIDE``, ``S12``)
+      4. ``trunnion``      Double-line trunnion / dummy support stub extending perpendicularly off an
+                           elbow or vertical riser with bolted baseplate tick (``DUMMY LEG``, 0 process welds)
+      5. ``clevis_hanger`` Clevis hanger rod extending upward with top structural attachment bar
+
+    Returns the list of support style names drawn on this sheet.
     """
     pdf = canvas.pdf
     rng = _rng_for(f"{seed_text}:{theme}:supports")
     rx, ry, rw, rh = draw_region
-    candidates: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float]]] = []
+
+    # Candidate straight-pipe positions: (pt, along, perp, is_riser)
+    pipe_cands: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float], bool]] = []
+    # Candidate elbow-heel positions for trunnions: (corner, stub_dir)
+    elbow_cands: list[tuple[tuple[float, float], tuple[float, float]]] = []
 
     for comp, _ref in comps:
-        if str(getattr(comp, "type", "")).upper() != "PIPE":
-            continue
-        pts = comp.all_points()
-        if len(pts) < 2:
-            continue
-        p0 = proj.page(pts[0].xyz)
-        p1 = proj.page(pts[-1].xyz)
-        seg_len = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
-        if seg_len < 18.0:
-            continue
-        ux, uy = (p1[0] - p0[0]) / seg_len, (p1[1] - p0[1]) / seg_len
-        for frac in (0.30, 0.50, 0.70):
-            mx = p0[0] + (p1[0] - p0[0]) * frac
-            my = p0[1] + (p1[1] - p0[1]) * frac
-            if _far_from_welds((mx, my), weld_dots, min_d=9.5):
-                candidates.append(((mx, my), (ux, uy), (-uy, ux)))
+        ctype = str(getattr(comp, "type", "")).upper()
+        if ctype == "PIPE":
+            pts = comp.all_points()
+            if len(pts) < 2:
+                continue
+            p0 = proj.page(pts[0].xyz)
+            p1 = proj.page(pts[-1].xyz)
+            seg_len = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+            if seg_len < 16.0:
+                continue
+            ux, uy = (p1[0] - p0[0]) / seg_len, (p1[1] - p0[1]) / seg_len
+            is_riser = abs(uy) > 0.78
+            for frac in (0.28, 0.45, 0.58, 0.72):
+                mx = p0[0] + (p1[0] - p0[0]) * frac
+                my = p0[1] + (p1[1] - p0[1]) * frac
+                if _far_from_welds((mx, my), weld_dots, min_d=9.0):
+                    pipe_cands.append(((mx, my), (ux, uy), (-uy, ux), is_riser))
+        elif "ELBOW" in ctype:
+            eps = list(getattr(comp, "end_points", ()) or ())
+            cps = list(getattr(comp, "centre_points", ()) or ())
+            if len(eps) >= 2 and cps:
+                c = proj.page(cps[0].xyz)
+                e0 = proj.page(eps[0].xyz)
+                e1 = proj.page(eps[1].xyz)
+                # Continue straight past the elbow corner along one leg (prefer downward/outward)
+                leg_dirs: list[tuple[float, float]] = []
+                for ep in (e0, e1):
+                    dx, dy = c[0] - ep[0], c[1] - ep[1]
+                    dl = math.hypot(dx, dy)
+                    if dl > 1.0:
+                        leg_dirs.append((dx / dl, dy / dl))
+                # Prefer downward (larger +dy) for realistic gravity trunnion
+                leg_dirs.sort(key=lambda v: -v[1])
+                for sdx, sdy in leg_dirs:
+                    end_probe = (c[0] + sdx * 10.5, c[1] + sdy * 10.5)
+                    mid_probe = (c[0] + sdx * 6.0, c[1] + sdy * 6.0)
+                    if (
+                        rx + 6.0 < end_probe[0] < rx + rw - 6.0
+                        and ry + 6.0 < end_probe[1] < ry + rh - 6.0
+                        and _far_from_welds(mid_probe, weld_dots, min_d=5.2)
+                        and _far_from_welds(end_probe, weld_dots, min_d=7.0)
+                    ):
+                        elbow_cands.append((c, (sdx, sdy)))
+                        break
 
-    if not candidates:
-        return
-    rng.shuffle(candidates)
-    chosen: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float]]] = []
-    for cand in candidates:
-        if all(math.hypot(cand[0][0] - c[0][0], cand[0][1] - c[0][1]) >= 14.0 for c in chosen):
-            chosen.append(cand)
-        if len(chosen) >= rng.randint(2, 5):
+    if not pipe_cands and not elbow_cands:
+        return []
+
+    rng.shuffle(pipe_cands)
+    rng.shuffle(elbow_cands)
+
+    target_n = rng.randint(3, 5)
+    # Pick well-spaced straight pipe spots
+    chosen_pipe: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float], bool]] = []
+    for cand in pipe_cands:
+        if all(math.hypot(cand[0][0] - c[0][0], cand[0][1] - c[0][1]) >= 13.5 for c in chosen_pipe):
+            chosen_pipe.append(cand)
+        if len(chosen_pipe) >= target_n:
             break
 
-    pdf.set_draw_color(0, 0, 0)
-    pdf.set_text_color(0, 0, 0)
-    kinds = ["GS", "SS", "GS", "HGR", "AS"]
-    rng.shuffle(kinds)
-    for idx, ((mx, my), (ux, uy), (px, py)) in enumerate(chosen, start=1):
-        kind = kinds[(idx - 1) % len(kinds)]
-        pdf.set_line_width(0.32)
-        if kind == "GS":
-            # Guided pipe shoe: V-shoe below + twin perpendicular guide bars straddling pipe + vertical stem
-            pdf.line(mx, my, mx - ux * 1.4, my + 2.8)
-            pdf.line(mx, my, mx + ux * 1.4, my + 2.8)
-            pdf.line(mx - 2.0, my + 2.8, mx + 2.0, my + 2.8)
-            for off in (-1.1, 1.1):
-                cx, cy = mx + ux * off, my + uy * off
-                pdf.line(cx - px * 2.1, cy - py * 2.1, cx + px * 2.1, cy + py * 2.1)
-            pdf.line(mx, my - 2.2, mx, my + 3.4)
-        elif kind == "SS":
-            # Sliding shoe: clean inverted V-triangle + horizontal base bar under pipe
-            pdf.line(mx, my, mx - 1.7, my + 3.0)
-            pdf.line(mx, my, mx + 1.7, my + 3.0)
-            pdf.line(mx - 2.2, my + 3.0, mx + 2.2, my + 3.0)
-        elif kind == "AS":
-            # Anchor: bold double X/cross ticks straddling pipe
-            pdf.set_line_width(0.42)
-            for off in (-0.9, 0.9):
-                cx, cy = mx + ux * off, my + uy * off
-                pdf.line(cx - px * 2.2, cy - py * 2.2, cx + px * 2.2, cy + py * 2.2)
-            pdf.line(mx - 1.8, my - 1.8, mx + 1.8, my + 1.8)
-            pdf.line(mx - 1.8, my + 1.8, mx + 1.8, my - 1.8)
+    # Build style schedule cycling through all 5 styles without duplicates first
+    remaining_styles = list(PIPE_SUPPORT_STYLES)
+    rng.shuffle(remaining_styles)
+    # Prioritize placing a trunnion on an elbow heel when available
+    assignments: list[tuple[str, tuple[float, float], tuple[float, float], tuple[float, float], bool]] = []
+    used_pts: list[tuple[float, float]] = []
+
+    if elbow_cands and "trunnion" in remaining_styles:
+        ec, edir = elbow_cands[0]
+        remaining_styles.remove("trunnion")
+        assignments.append(("trunnion", ec, edir, (-edir[1], edir[0]), False))
+        used_pts.append(ec)
+
+    for cand in chosen_pipe:
+        if len(assignments) >= target_n:
+            break
+        if any(math.hypot(cand[0][0] - u[0], cand[0][1] - u[1]) < 12.0 for u in used_pts):
+            continue
+        if not remaining_styles:
+            remaining_styles = list(PIPE_SUPPORT_STYLES)
+            rng.shuffle(remaining_styles)
+        # If this spot is a vertical riser and trunnion is still queued, place it here
+        if cand[3] and "trunnion" in remaining_styles:
+            style = "trunnion"
+            remaining_styles.remove("trunnion")
         else:
-            # Clevis / spring hanger: clamp + vertical rod + loop
-            tx, ty = mx, my - 4.8
-            pdf.line(mx - px * 1.6, my - py * 1.6, mx + px * 1.6, my + py * 1.6)
-            pdf.line(mx, my, tx, ty)
-            pdf.ellipse(tx - 1.0, ty - 2.0, 2.0, 2.0)
+            style = remaining_styles.pop(0)
+        assignments.append((style, cand[0], cand[1], cand[2], cand[3]))
+        used_pts.append(cand[0])
 
-        # Adjacent BOM item square (e.g. [4] or [3]) just off the support
-        bx = max(rx + 2.0, min(rx + rw - 8.0, mx - ux * 3.5 + px * 4.5 - 2.0))
-        by = max(ry + 2.0, min(ry + rh - 6.0, my - uy * 3.5 + py * 4.5 - 1.8))
-        if _far_from_welds((bx, by), weld_dots, min_d=8.5):
-            pdf.set_line_width(0.24)
-            pdf.line(mx, my, bx + 2.0, by + 1.8)
-            pdf.set_fill_color(255, 255, 255)
-            pdf.rect(bx, by, 4.0, 3.4, style="DF")
-            pdf.set_font("Helvetica", size=4.5)
-            lbl = str(rng.choice(["3", "4", "5", "S4"]))
-            pdf.text(bx + 0.9, by + 2.5, lbl)
+    if not assignments:
+        return []
 
-        # Support tag box (e.g., 51-5101-S21-07-GS / SST-079) leadered above or below
-        box_w, box_h = 28.0, 6.2
-        tag_x = max(rx + 3.0, min(rx + rw - box_w - 3.0, mx + rng.choice([-1, 1]) * 14.0 - box_w / 2.0))
-        tag_y = max(ry + 3.0, min(ry + rh - box_h - 3.0, my + (-15.0 if my > ry + rh * 0.3 else 12.0)))
-        if _far_from_welds((tag_x + box_w / 2.0, tag_y + box_h / 2.0), weld_dots, min_d=14.0):
-            pdf.set_line_width(0.22)
-            pdf.line(mx, my, tag_x + box_w / 2.0, tag_y + (box_h if tag_y < my else 0.0))
+    pdf.set_draw_color(0, 0, 0)
+    pdf.set_fill_color(0, 0, 0)
+    pdf.set_text_color(0, 0, 0)
+    placed_boxes: list[tuple[float, float, float, float]] = []
+    drawn_styles: list[str] = []
+
+    def _box_overlaps(bx: float, by: float, bw: float, bh: float, pad: float = 1.5) -> bool:
+        for ox, oy, ow, oh in placed_boxes:
+            if not (bx + bw + pad < ox or ox + ow + pad < bx or by + bh + pad < oy or oy + oh + pad < by):
+                return True
+        return False
+
+    existing_labels = list(getattr(canvas, "label_boxes", ()))
+    pipe_segments = list(getattr(canvas, "segments", ()))
+
+    def _box_hits_segment(bx: float, by: float, bw: float, bh: float, pad: float = 1.2) -> bool:
+        x0, y0, x1, y1 = bx - pad, by - pad, bx + bw + pad, by + bh + pad
+        for (ax, ay), (cx, cy) in pipe_segments:
+            if max(ax, cx) < x0 or min(ax, cx) > x1 or max(ay, cy) < y0 or min(ay, cy) > y1:
+                continue
+            # Sample 5 points along segment for fast, reliable overlap rejection
+            for k in range(5):
+                t = k * 0.25
+                sx = ax + (cx - ax) * t
+                sy = ay + (cy - ay) * t
+                if x0 <= sx <= x1 and y0 <= sy <= y1:
+                    return True
+        return False
+
+    def _box_hits_existing_label(bx: float, by: float, bw: float, bh: float, pad: float = 1.0) -> bool:
+        for ox, oy, ow, oh in existing_labels:
+            if not (bx + bw + pad < ox or ox + ow + pad < bx or by + bh + pad < oy or oy + oh + pad < by):
+                return True
+        return False
+
+    def _place_support_tag(
+        anchor: tuple[float, float],
+        lines: list[str],
+        *,
+        bom_square: str | None = None,
+        force: bool = False,
+    ) -> None:
+        pdf.set_font("Helvetica", size=4.5)
+        max_tw = max(pdf.get_string_width(ln) for ln in lines)
+        bw = max(14.0, max_tw + 3.4)
+        bh = 3.4 if len(lines) == 1 else 6.2
+        offsets = [
+            (14.0, -14.0), (-14.0, -14.0), (14.0, 13.0), (-14.0, 13.0),
+            (22.0, -6.0), (-22.0, -6.0), (22.0, 6.0), (-22.0, 6.0),
+            (0.0, -18.0), (0.0, 16.0), (26.0, -16.0), (-26.0, -16.0),
+            (26.0, 16.0), (-26.0, 16.0),
+        ]
+        rng.shuffle(offsets)
+        best: tuple[float, float, float] | None = None
+        chosen_pos: tuple[float, float] | None = None
+        for dx, dy in offsets:
+            tx = max(rx + 2.5, min(rx + rw - bw - 2.5, anchor[0] + dx - bw * 0.5))
+            ty = max(ry + 2.5, min(ry + rh - bh - 2.5, anchor[1] + dy - bh * 0.5))
+            cx, cy = tx + bw * 0.5, ty + bh * 0.5
+            d_weld = min((math.hypot(cx - wx, cy - wy) for wx, wy in weld_dots), default=99.0)
+            ov = _box_overlaps(tx, ty, bw, bh)
+            hit_seg = _box_hits_segment(tx, ty, bw, bh)
+            hit_lbl = _box_hits_existing_label(tx, ty, bw, bh)
+            if not ov and not hit_seg and not hit_lbl and d_weld >= 12.0:
+                chosen_pos = (tx, ty)
+                break
+            score = (
+                (0.0 if not ov else -80.0)
+                + (0.0 if not hit_seg else -60.0)
+                + (0.0 if not hit_lbl else -40.0)
+                + min(d_weld, 18.0)
+            )
+            if best is None or score > best[0]:
+                best = (score, tx, ty)
+        if chosen_pos is None:
+            if not force or best is None:
+                return
+            chosen_pos = (best[1], best[2])
+
+        tx, ty = chosen_pos
+        placed_boxes.append((tx, ty, bw, bh))
+        existing_labels.append((tx, ty, bw, bh))
+        # Leader edge point closest to anchor
+        lx_end = tx + (bw if tx + bw < anchor[0] else (0.0 if tx > anchor[0] else bw * 0.5))
+        ly_end = ty + (bh if ty + bh < anchor[1] else (0.0 if ty > anchor[1] else bh * 0.5))
+        pdf.set_draw_color(0, 0, 0)
+        pdf.set_line_width(0.22)
+        pdf.line(anchor[0], anchor[1], lx_end, ly_end)
+        pdf.set_fill_color(255, 255, 255)
+        pdf.rect(tx, ty, bw, bh, style="DF")
+        pdf.set_font("Helvetica", size=4.5)
+        pdf.set_text_color(0, 0, 0)
+        if len(lines) == 1:
+            pdf.text(tx + 1.6, ty + 2.4, lines[0])
+        else:
+            pdf.text(tx + 1.6, ty + 2.5, lines[0])
+            pdf.text(tx + 1.6, ty + 5.1, lines[1])
+
+        # Optional small BOM square ([7], [4], [S8]) tucked cleanly beside the tag box
+        if bom_square is not None:
+            pdf.set_font("Helvetica", size=4.4)
+            sw = max(3.8, pdf.get_string_width(bom_square) + 1.8)
+            sh = 3.4
+            sq_x = tx - sw - 1.0 if tx - sw - 1.0 > rx + 2.0 else tx + bw + 1.0
+            sq_y = ty + (bh - sh) * 0.5
+            if rx + 1.5 < sq_x and sq_x + sw < rx + rw - 1.5 and not _box_overlaps(sq_x, sq_y, sw, sh, pad=0.4):
+                placed_boxes.append((sq_x, sq_y, sw, sh))
+                pdf.set_fill_color(255, 255, 255)
+                pdf.set_line_width(0.24)
+                pdf.rect(sq_x, sq_y, sw, sh, style="DF")
+                pdf.text(sq_x + 0.9, sq_y + 2.4, bom_square)
+
+    for idx, (style, (mx, my), (ux, uy), (px, py), is_riser) in enumerate(assignments, start=1):
+        pdf.set_draw_color(0, 0, 0)
+        pdf.set_fill_color(0, 0, 0)
+        pdf.set_text_color(0, 0, 0)
+
+        if style == "twin_bar":
+            # 1) Twin parallel perpendicular bars (||) straddling pipe — looks almost
+            #    identical to a socket-weld coupling, ALWAYS paired with a support tag!
+            pdf.set_line_width(0.44)
+            bar_half = rng.uniform(1.9, 2.35)
+            bar_off = rng.uniform(1.15, 1.45)
+            for off in (-bar_off, bar_off):
+                cx, cy = mx + ux * off, my + uy * off
+                pdf.line(cx - px * bar_half, cy - py * bar_half,
+                         cx + px * bar_half, cy + py * bar_half)
+            tag_variant = rng.choice([
+                [f"SST-0{rng.randint(11, 99)}", f'S{rng.randint(2, 18)} / 5UBG-{rng.choice(["1.5", "2", "3", "4"])}"'],
+                [f"S{rng.randint(2, 15)} / 55BAS{rng.randint(1, 9)}", f"SST-0{rng.randint(11, 99)}"],
+                [f'S{rng.randint(2, 12)} / 5UBG-{rng.choice(["2", "3", "4"])}"'],
+            ])
+            _place_support_tag(
+                (mx, my),
+                tag_variant,
+                bom_square=str(rng.choice(["7", "4", "5", "S8"])),
+                force=True,
+            )
+
+        elif style == "t_shoe":
+            # 2) Underside triangular / T-shoe saddle bracket
+            pdf.set_line_width(0.34)
+            if is_riser:
+                side = 1.0 if mx < rx + rw * 0.6 else -1.0
+                dx, dy = side, 0.0
+                pdf.line(mx, my - 1.7, mx + dx * 3.2, my - 2.3)
+                pdf.line(mx, my + 1.7, mx + dx * 3.2, my + 2.3)
+                pdf.line(mx + dx * 3.2, my - 2.8, mx + dx * 3.2, my + 2.8)
+            else:
+                if rng.random() < 0.55:
+                    # Inverted triangular saddle + horizontal base plate + tiny T-stem
+                    pdf.line(mx - ux * 1.4, my - uy * 1.4, mx - 1.9, my + 3.2)
+                    pdf.line(mx + ux * 1.4, my + uy * 1.4, mx + 1.9, my + 3.2)
+                    pdf.line(mx - 2.6, my + 3.2, mx + 2.6, my + 3.2)
+                    pdf.line(mx, my + 3.2, mx, my + 4.3)
+                else:
+                    # T-shoe bracket (vertical web + horizontal baseplate + slide ticks)
+                    pdf.line(mx, my, mx, my + 3.4)
+                    pdf.set_line_width(0.42)
+                    pdf.line(mx - 2.8, my + 3.4, mx + 2.8, my + 3.4)
+                    pdf.set_line_width(0.22)
+                    pdf.line(mx - 1.5, my + 3.4, mx, my + 1.2)
+                    pdf.line(mx + 1.5, my + 3.4, mx, my + 1.2)
+            tag_lines = rng.choice([
+                ["PIPE SHOE", f"PS-{rng.randint(1, 19):02d}-{rng.randint(10, 49)}"],
+                [f"S{rng.randint(10, 29)} / PIPE SHOE", f"PS-{rng.randint(1, 19):02d}-{rng.randint(10, 49)}"],
+            ])
+            _place_support_tag((mx, my + (0.0 if is_riser else 3.2)), tag_lines, force=True)
+
+        elif style == "ubolt_guide":
+            # 3) Circle/loop U-bolt guide + perpendicular directional arrow
+            r_loop = rng.uniform(1.6, 1.95)
+            pdf.set_line_width(0.34)
+            pdf.ellipse(mx - r_loop, my - r_loop, 2.0 * r_loop, 2.0 * r_loop)
+            arr_sgn = 1.0 if (my < ry + rh * 0.5) else -1.0
+            adx, ady = px * arr_sgn, py * arr_sgn
+            a_start = (mx + adx * r_loop, my + ady * r_loop)
+            a_tip = (mx + adx * (r_loop + 4.8), my + ady * (r_loop + 4.8))
+            pdf.set_line_width(0.28)
+            pdf.line(a_start[0], a_start[1], a_tip[0], a_tip[1])
+            # Filled directional arrowhead
+            b_pt = (a_tip[0] - adx * 1.8, a_tip[1] - ady * 1.8)
+            pdf.set_fill_color(0, 0, 0)
+            pdf.polygon(
+                [
+                    a_tip,
+                    (b_pt[0] + ux * 0.65, b_pt[1] + uy * 0.65),
+                    (b_pt[0] - ux * 0.65, b_pt[1] - uy * 0.65),
+                ],
+                style="F",
+            )
+            tag_lines = rng.choice([
+                ["U-BOLT GUIDE", f"S{rng.randint(10, 24)} / PS-{rng.randint(101, 399)}"],
+                [f"S{rng.randint(10, 24)}", "U-BOLT GUIDE"],
+            ])
+            _place_support_tag(a_tip, tag_lines, force=True)
+
+        elif style == "trunnion":
+            # 4) Double-line trunnion / dummy support stub extending off elbow or riser
+            #    with bolted baseplate tick at end — 0 process welds!
+            if elbow_cands and (mx, my) == elbow_cands[0][0]:
+                sdx, sdy = ux, uy
+            elif is_riser:
+                side = 1.0 if mx < rx + rw * 0.55 else -1.0
+                sdx, sdy = side, 0.0
+            else:
+                # Extend vertically downward off straight run
+                sdx, sdy = 0.0, 1.0 if my < ry + rh - 20.0 else -1.0
+            spx, spy = -sdy, sdx
+            stub_len = rng.uniform(8.8, 12.0)
+            end_x = max(rx + 5.0, min(rx + rw - 5.0, mx + sdx * stub_len))
+            end_y = max(ry + 5.0, min(ry + rh - 5.0, my + sdy * stub_len))
+            actual_len = math.hypot(end_x - mx, end_y - my)
+            if actual_len >= 5.5:
+                hw = 1.1
+                quad = [
+                    (mx + spx * hw, my + spy * hw),
+                    (end_x + spx * hw, end_y + spy * hw),
+                    (end_x - spx * hw, end_y - spy * hw),
+                    (mx - spx * hw, my - spy * hw),
+                ]
+                pdf.set_fill_color(255, 255, 255)
+                pdf.set_line_width(0.32)
+                pdf.polygon(quad, style="DF")
+                # Bolted baseplate bar at far end + two bolt ticks + ground hatch
+                plate_hw = 3.2
+                pdf.set_line_width(0.44)
+                pdf.line(end_x - spx * plate_hw, end_y - spy * plate_hw,
+                         end_x + spx * plate_hw, end_y + spy * plate_hw)
+                pdf.set_line_width(0.24)
+                for b_off in (-2.2, 2.2):
+                    bx_p = end_x + spx * b_off
+                    by_p = end_y + spy * b_off
+                    pdf.line(bx_p - sdx * 0.9, by_p - sdy * 0.9,
+                             bx_p + sdx * 0.9, by_p + sdy * 0.9)
+                pdf.set_line_width(0.18)
+                for h_off in (-2.4, -0.8, 0.8, 2.4):
+                    hx_p = end_x + spx * h_off
+                    hy_p = end_y + spy * h_off
+                    pdf.line(hx_p, hy_p, hx_p + sdx * 1.4 - spx * 0.8, hy_p + sdy * 1.4 - spy * 0.8)
+            tag_lines = rng.choice([
+                [f'{rng.choice(["2", "3", "4"])}" TRUNNION SUPPORT', f"S{rng.randint(10, 28)} / PS-{rng.randint(1, 19):02d}"],
+                ["DUMMY LEG", f"S{rng.randint(10, 28)} / PS-{rng.randint(1, 19):02d}"],
+            ])
+            _place_support_tag((end_x, end_y), tag_lines, force=True)
+
+        else:  # clevis_hanger
+            # 5) Clevis hanger rod extending upward with top structural attachment bar
+            rod_len = min(rng.uniform(8.5, 11.5), max(5.5, my - (ry + 7.0)))
+            top_x, top_y = mx, my - rod_len
+            pdf.set_line_width(0.34)
+            # Clamp bar straddling pipe + small clevis loop just above pipe
+            pdf.line(mx - px * 1.65, my - py * 1.65, mx + px * 1.65, my + py * 1.65)
             pdf.set_fill_color(255, 255, 255)
-            pdf.rect(tag_x, tag_y, box_w, box_h, style="DF")
-            pdf.set_font("Helvetica", size=4.5)
-            ln1 = f"51-{rng.randint(5100, 5199)}-S{rng.randint(10, 29)}-{idx:02d}-{kind}"
-            ln2 = f"SST-0{rng.randint(60, 99)}"
-            pdf.text(tag_x + 1.5, tag_y + 2.6, ln1)
-            pdf.text(tag_x + 7.5, tag_y + 5.2, ln2)
+            pdf.ellipse(mx - 1.05, my - 2.7, 2.1, 2.1, style="DF")
+            # Vertical hanger rod rising to top attachment bar
+            pdf.set_line_width(0.28)
+            pdf.line(mx, my - 2.7, top_x, top_y)
+            # Top structural attachment bar + diagonal steel hatch ticks
+            pdf.set_line_width(0.44)
+            pdf.line(top_x - 3.2, top_y, top_x + 3.2, top_y)
+            pdf.set_line_width(0.18)
+            for h_off in (-2.6, -1.0, 0.6, 2.2):
+                pdf.line(top_x + h_off, top_y, top_x + h_off + 1.0, top_y - 1.5)
+            tag_lines = [
+                f"51-{rng.randint(5100, 5199)}-HANGER-{idx:02d}-{rng.choice(['GS', 'SS', 'AS'])}",
+                f"HGR-{rng.randint(10, 99)}",
+            ]
+            _place_support_tag((top_x, top_y + rod_len * 0.45), tag_lines, force=True)
+
+        drawn_styles.append(style)
+
+    return drawn_styles
 
 
 # ---------------------------------------------------------------------------
@@ -1427,11 +1997,17 @@ def draw_flow_arrows(
     comps: list[tuple[Any, str]],
     weld_dots: list[tuple[float, float]],
     seed_text: str,
-) -> None:
-    """Draw 1-3 solid-black filled inline flow-direction arrowheads on straight pipe runs.
+) -> list[str]:
+    """Draw 2-4 realistic NON-WELD flow-direction arrows along straight pipe segments.
 
-    Zero ground-truth welds: teaches vision models not to confuse dark inline
-    flow arrowheads (or adjacent [1] pipe item tags) with weld dots.
+    Mixes all 5 authentic real-world flow arrow sizes & styles (0 welds):
+      1. ``tiny_inline``     Tiny solid inline triangle (~2.2-2.8 mm long right on centerline)
+      2. ``bold_inline``     Medium & large solid filled inline triangle (~3.8-6.0 mm long)
+      3. ``open_chevron``    Hollow / open-vee inline chevron arrow (``>`` or ``>>`` astride pipe)
+      4. ``offset_parallel`` Offset parallel flow arrow floating ~4-6 mm beside pipe
+      5. ``slim_leadered``   Slim ``[1]``/``[2]``-leadered inline flow arrow (clean inside insulation)
+
+    Returns the list of flow arrow style names drawn on this sheet.
     """
     pdf = canvas.pdf
     rng = _rng_for(f"{seed_text}:flow_arrows")
@@ -1445,47 +2021,61 @@ def draw_flow_arrows(
         p0 = proj.page(pts[0].xyz)
         p1 = proj.page(pts[-1].xyz)
         seg_len = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
-        if seg_len < 16.0:
+        if seg_len < 15.0:
             continue
         ux, uy = (p1[0] - p0[0]) / seg_len, (p1[1] - p0[1]) / seg_len
-        for frac in (0.35, 0.50, 0.65):
+        for frac in (0.30, 0.50, 0.70):
             mx = p0[0] + (p1[0] - p0[0]) * frac
             my = p0[1] + (p1[1] - p0[1]) * frac
-            if _far_from_welds((mx, my), weld_dots, min_d=9.0):
+            if _far_from_welds((mx, my), weld_dots, min_d=8.5):
                 cands.append(((mx, my), (ux, uy), (-uy, ux)))
 
     if not cands:
-        return
+        return []
     rng.shuffle(cands)
+    target_n = rng.randint(2, 4)
     picked: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float]]] = []
     for c in cands:
-        if all(math.hypot(c[0][0] - p[0][0], c[0][1] - p[0][1]) >= 16.0 for p in picked):
+        if all(math.hypot(c[0][0] - p[0][0], c[0][1] - p[0][1]) >= 14.0 for p in picked):
             picked.append(c)
-        if len(picked) >= rng.randint(1, 3):
+        if len(picked) >= target_n:
             break
 
     pdf.set_draw_color(0, 0, 0)
     pdf.set_fill_color(0, 0, 0)
     pdf.set_text_color(0, 0, 0)
-    # Mix BOTH slim [1]-leadered flow arrows AND bold filled solid-black
-    # inline triangular flow arrowheads (W_HEADER_p07 / GOHT_p05 style).
-    if len(picked) >= 2:
-        styles = ["bold_inline", "slim_leadered"] + [
-            rng.choice(("bold_inline", "slim_leadered")) for _ in range(len(picked) - 2)
-        ]
-        rng.shuffle(styles)
-    else:
-        styles = [rng.choice(("bold_inline", "slim_leadered"))]
 
-    for arrow_style, ((mx, my), (ux, uy), (px, py)) in zip(styles, picked):
+    style_pool = list(FLOW_ARROW_STYLES)
+    rng.shuffle(style_pool)
+    drawn_styles: list[str] = []
+
+    for idx, ((mx, my), (ux, uy), (px, py)) in enumerate(picked):
+        arrow_style = style_pool[idx % len(style_pool)]
         sgn = rng.choice((-1.0, 1.0))
         dx, dy = ux * sgn, uy * sgn
-        if arrow_style == "bold_inline":
-            # Bold filled solid-black triangular flow arrowhead sitting directly
-            # inline on the pipe centerline (W_HEADER_p07 / GOHT_p05 style).
-            tip_len = rng.uniform(2.5, 3.2)
-            base_len = rng.uniform(2.1, 2.8)
-            w_half = rng.uniform(1.35, 1.75)
+
+        if arrow_style == "tiny_inline":
+            # 1) Tiny solid inline triangle (~2.2-2.8 mm long right on centerline)
+            total_len = rng.uniform(2.2, 2.8)
+            tip_len = total_len * 0.55
+            base_len = total_len * 0.45
+            w_half = rng.uniform(0.58, 0.78)
+            tip = (mx + dx * tip_len, my + dy * tip_len)
+            base = (mx - dx * base_len, my - dy * base_len)
+            tri = [
+                tip,
+                (base[0] + px * w_half, base[1] + py * w_half),
+                (base[0] - px * w_half, base[1] - py * w_half),
+            ]
+            pdf.set_line_width(0.18)
+            pdf.polygon(tri, style="DF")
+
+        elif arrow_style == "bold_inline":
+            # 2) Medium & large solid filled inline triangle (~3.8-6.0 mm long)
+            total_len = rng.uniform(3.8, 6.0)
+            tip_len = total_len * 0.54
+            base_len = total_len * 0.46
+            w_half = rng.uniform(1.15, 1.85)
             tip = (mx + dx * tip_len, my + dy * tip_len)
             base = (mx - dx * base_len, my - dy * base_len)
             tri = [
@@ -1495,11 +2085,52 @@ def draw_flow_arrows(
             ]
             pdf.set_line_width(0.24)
             pdf.polygon(tri, style="DF")
-        else:
-            # Slim/compact filled flow arrowhead with optional [1] pipe item square
-            tip_len = rng.uniform(1.15, 1.55)
-            base_len = rng.uniform(0.95, 1.35)
-            w_half = rng.uniform(0.62, 0.85)
+
+        elif arrow_style == "open_chevron":
+            # 3) Hollow / open-vee inline chevron arrow (> or >> astride pipe)
+            arm_back = rng.uniform(2.5, 3.4)
+            w_half = rng.uniform(1.4, 2.0)
+            n_chev = 2 if rng.random() < 0.45 else 1
+            pdf.set_line_width(0.36)
+            for ci in range(n_chev):
+                shift = (0.9 - ci * 1.9) if n_chev == 2 else 0.0
+                tip = (mx + dx * (arm_back * 0.45 + shift), my + dy * (arm_back * 0.45 + shift))
+                tail = (tip[0] - dx * arm_back, tip[1] - dy * arm_back)
+                w1 = (tail[0] + px * w_half, tail[1] + py * w_half)
+                w2 = (tail[0] - px * w_half, tail[1] - py * w_half)
+                pdf.line(w1[0], w1[1], tip[0], tip[1])
+                pdf.line(w2[0], w2[1], tip[0], tip[1])
+
+        elif arrow_style == "offset_parallel":
+            # 4) Offset parallel flow arrow floating ~4-6 mm beside the pipe
+            off_mm = rng.uniform(4.2, 5.8)
+            side = rng.choice((-1.0, 1.0))
+            cx, cy = mx + px * side * off_mm, my + py * side * off_mm
+            if not _far_from_welds((cx, cy), weld_dots, min_d=6.5):
+                side = -side
+                cx, cy = mx + px * side * off_mm, my + py * side * off_mm
+            shaft_half = rng.uniform(3.6, 5.2)
+            tail = (cx - dx * shaft_half, cy - dy * shaft_half)
+            tip = (cx + dx * shaft_half, cy + dy * shaft_half)
+            head_len = rng.uniform(2.4, 3.1)
+            head_w = rng.uniform(0.85, 1.10)
+            base = (tip[0] - dx * head_len, tip[1] - dy * head_len)
+            pdf.set_line_width(0.28)
+            pdf.line(tail[0], tail[1], base[0], base[1])
+            pdf.polygon(
+                [
+                    tip,
+                    (base[0] + px * head_w, base[1] + py * head_w),
+                    (base[0] - px * head_w, base[1] - py * head_w),
+                ],
+                style="DF",
+            )
+
+        else:  # slim_leadered
+            # 5) Slim [1]/[2]-leadered inline flow arrow (clean inside twin dashed insulation)
+            tip_len = rng.uniform(1.25, 1.65)
+            base_len = rng.uniform(1.05, 1.40)
+            w_half = rng.uniform(0.64, 0.85)
             tip = (mx + dx * tip_len, my + dy * tip_len)
             base = (mx - dx * base_len, my - dy * base_len)
             tri = [
@@ -1507,19 +2138,25 @@ def draw_flow_arrows(
                 (base[0] + px * w_half, base[1] + py * w_half),
                 (base[0] - px * w_half, base[1] - py * w_half),
             ]
-            pdf.set_line_width(0.2)
+            pdf.set_line_width(0.20)
             pdf.polygon(tri, style="DF")
-            if rng.random() < 0.85:
-                side = rng.choice((-1.0, 1.0))
-                bx, by = mx + px * side * 4.4 - 1.7, my + py * side * 4.4 - 1.5
-                if _far_from_welds((bx, by), weld_dots, min_d=8.0):
-                    pdf.set_line_width(0.18)
-                    pdf.line(base[0], base[1], bx + 1.7, by + 1.5)
-                    pdf.set_fill_color(255, 255, 255)
-                    pdf.rect(bx, by, 3.4, 3.0, style="DF")
-                    pdf.set_font("Helvetica", size=4.4)
-                    pdf.text(bx + 1.0, by + 2.2, str(rng.choice(["1", "2"])))
-                    pdf.set_fill_color(0, 0, 0)
+            lbl = str(rng.choice(["1", "2"]))
+            side = rng.choice((-1.0, 1.0))
+            pdf.set_font("Helvetica", size=4.4)
+            bw = max(3.6, pdf.get_string_width(lbl) + 1.8)
+            bh = 3.2
+            bx, by = mx + px * side * 4.8 - bw * 0.5, my + py * side * 4.8 - bh * 0.5
+            if _far_from_welds((bx + bw * 0.5, by + bh * 0.5), weld_dots, min_d=7.5):
+                pdf.set_line_width(0.18)
+                pdf.line(base[0], base[1], bx + bw * 0.5, by + bh * 0.5)
+                pdf.set_fill_color(255, 255, 255)
+                pdf.rect(bx, by, bw, bh, style="DF")
+                pdf.text(bx + 0.9, by + 2.3, lbl)
+                pdf.set_fill_color(0, 0, 0)
+
+        drawn_styles.append(arrow_style)
+
+    return drawn_styles
 
 
 def draw_offset_triangles(

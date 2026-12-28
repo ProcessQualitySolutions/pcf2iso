@@ -71,8 +71,9 @@ from .model import Component, PcfDocument, Point
 from .skeys import (classify, filter_symbol, is_annotation_symbol, is_blind_flange,
                     is_instrument_valve, is_pulled_bend, is_slip_on_flange, is_weld_coupling,
                     looks_like_flange, valve_operator, valve_subtype)
-from .themes import (BOM_SIDES, INK_COLORS, SHEET_THEMES, SW_STYLES,
-                     WELD_MARK_STYLES, _rng_for, apply_spool_viewport,
+from .themes import (BOM_SIDES, FONT_STYLES, INK_COLORS, SHEET_THEMES,
+                     SW_STYLES, WELD_MARK_STYLES, _rng_for,
+                     apply_spool_viewport, configure_pdf_font_style,
                      draw_cad_clutter, draw_cad_redlines,
                      draw_cyan_iso_pad_background, draw_dashed_continuations,
                      draw_flow_arrows, draw_hard_distractors,
@@ -210,6 +211,7 @@ class RenderOptions:
     add_weld_gaps: bool = False      # explicit 1/8" / 3/32" / 3mm butt-weld root gap breaks
     sw_style: str = "classic"        # classic | isogen_cup | ticks | dotless
     thin_pipe: bool = False          # thinner CAD line width (~0.25-0.32 mm) on main pipe strokes
+    font_style: str = "helvetica"    # helvetica | shx_cad | hand_draft | condensed
 
 
 @dataclass
@@ -926,12 +928,13 @@ class _Canvas:
     def __init__(self, pdf, bounds: tuple[float, float, float, float] | None = None,
                  spread: float = 1.0, *, line_weight_scale: float = 1.0,
                  dimension_font_scale: float = 1.0, dimension_style: str = "auto",
-                 heavy_dim_arrows: bool = False):
+                 heavy_dim_arrows: bool = False, font_style: str = "helvetica"):
         self.line_weight_scale = line_weight_scale
         self.pipe_weight_scale = 1.0
         self.dimension_font_scale = dimension_font_scale
         self.dimension_style = dimension_style
         self.heavy_dim_arrows = heavy_dim_arrows
+        self.font_style = font_style
         self.pdf = pdf
         self.label_boxes: list[tuple[float, float, float, float]] = []
         self.crowded_callouts: list[str] = []
@@ -1247,6 +1250,8 @@ def render_pdf(
         raise ValueError(f"weld mark style must be one of {WELD_MARK_STYLES}")
     if options.sw_style not in SW_STYLES:
         raise ValueError(f"socket-weld style must be one of {SW_STYLES}")
+    if options.font_style not in FONT_STYLES:
+        raise ValueError(f"font style must be one of {FONT_STYLES}")
     if options.dimension_style not in ("auto", "leader"):
         raise ValueError("dimension style must be auto or leader")
     if options.not_to_scale and not (
@@ -1262,6 +1267,8 @@ def render_pdf(
                unit="mm", format=(page_h, page_w) if page_w >= page_h else (page_w, page_h))
     pdf.set_auto_page_break(False)
     pdf.add_page()
+    if options.font_style != "helvetica":
+        configure_pdf_font_style(pdf, options.font_style)
     pdf.set_text_color(0, 0, 0)
     pdf.set_draw_color(0, 0, 0)
 
@@ -1279,6 +1286,7 @@ def render_pdf(
         dimension_font_scale=options.dimension_font_scale,
         dimension_style=options.dimension_style,
         heavy_dim_arrows=options.heavy_dim_arrows,
+        font_style=options.font_style,
     )
 
     comps: list[tuple[Component, str]] = []
