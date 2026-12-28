@@ -74,17 +74,23 @@ from _common import (
     parse_properties,
     print_workspace_guard,
     render_artifacts,
+    resolve_render_options,
 )
 
 from pcf import (  # noqa: E402
+    DEFAULT_ZIPMAP_DPI,
+    DEFAULT_ZIPMAP_SCHEMA_ID,
     ConnectivityGraph,
     build_continuation_map,
+    build_zipmap_document,
     default_split_distance,
     find_project_root,
     is_sheet_pcf,
     load_config,
     log_to_wiki,
+    parse_field_map,
     save_config,
+    write_zipmap,
 )
 
 _SPREAD_STEP = 1.35
@@ -229,8 +235,43 @@ def main(argv=None) -> int:
                         help="visual skew of flat 45/135/225/315-degree runs, "
                              "which a strict isometric draws vertically on top "
                              "of the risers (default 10; 0 = strict isometric)")
+    zipmap_group = parser.add_argument_group(
+        "Zipmap JSON export (qcdatabase.ai)",
+        "Opt-in production export of a self-contained zipmap_json 1.1 payload "
+        "beside each rendered PDF (requires PyMuPDF / fitz).",
+    )
+    zipmap_group.add_argument(
+        "--zipmap", action="store_true",
+        help="emit <stem>.zipmap.json beside <stem>.pdf",
+    )
+    zipmap_group.add_argument(
+        "--zipmap-schema-id", default=DEFAULT_ZIPMAP_SCHEMA_ID, metavar="ID",
+        help=f"target MapItemSchema UUID/id for map_item_datasets[0].schema_id "
+             f"(default: {DEFAULT_ZIPMAP_SCHEMA_ID!r})",
+    )
+    zipmap_group.add_argument(
+        "--zipmap-dpi", type=int, default=DEFAULT_ZIPMAP_DPI, metavar="DPI",
+        help=f"raster PNG DPI for the Zipmap display layer (default: {DEFAULT_ZIPMAP_DPI})",
+    )
+    zipmap_group.add_argument(
+        "--zipmap-field-map", default=None, metavar="SPEC",
+        help="optional JSON file or dst=src,dst2=src2 mapping for extra schema data keys",
+    )
+    zipmap_group.add_argument(
+        "--zipmap-no-pdf", action="store_true",
+        help="omit pdf_b64 (emit PNG-only Zipmap)",
+    )
     add_render_style_flags(parser)
     args = parser.parse_args(argv)
+
+    zipmap_field_map: dict[str, str] | None = None
+    if args.zipmap:
+        if args.zipmap_dpi <= 0:
+            parser.error("--zipmap-dpi must be a positive integer")
+        try:
+            zipmap_field_map = parse_field_map(args.zipmap_field_map)
+        except ValueError as exc:
+            parser.error(f"--zipmap-field-map: {exc}")
 
     files = collect_pcf_files(args.paths)
     balloon_spread = _resolve_balloon_spread(args, files[0])
@@ -302,6 +343,27 @@ def main(argv=None) -> int:
         print(f"  cuts     {cuts_path} ({len(result.cut_pieces)} pieces)")
         print(f"  dims     {dims_path} "
               f"({sum(1 for d in result.dimensions if not d.suppressed)} shown)")
+        if args.zipmap:
+            resolved_opts = resolve_render_options(path, per_file)
+            if not resolved_opts.drawing_no:
+                resolved_opts.drawing_no = path.stem
+            try:
+                zm_doc = build_zipmap_document(
+                    pdf_path,
+                    result,
+                    doc,
+                    options=resolved_opts,
+                    schema_id=args.zipmap_schema_id,
+                    dpi=args.zipmap_dpi,
+                    embed_pdf=not args.zipmap_no_pdf,
+                    field_map=zipmap_field_map,
+                )
+            except (ValueError, RuntimeError) as exc:
+                parser.error(f"{path.name}: {exc}")
+            zm_path = write_zipmap(zm_doc, pdf_path.with_suffix(".zipmap.json"))
+            n_items = len(zm_doc["map_item_datasets"][0]["map_items"])
+            img = zm_doc["image"]
+            print(f"  zipmap   {zm_path} ({n_items} items, {img['width']}x{img['height']}px)")
         for cont in result.continuations:
             how = "drawing" if cont.resolved else "PCF reference (unresolved)"
             print(f"  cont.    {cont.label} -- {how}")

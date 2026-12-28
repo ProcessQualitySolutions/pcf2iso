@@ -146,7 +146,8 @@ its path -- no pip install).
 | `scripts/split_by_distance.py` | sheet check + split: groups further apart than the split distance become `_SHT_N` sheets; `--spool-key K` renders them hybrid (spool labels + declared field welds) |
 | `scripts/split_pcf.py` | split at a weld (`--at weld:N`) or coordinate; parts auto-render as `_SHT_N` sheets |
 | `scripts/merge_pcf.py` | merge files; item-code reconciliation; NOT ADJACENT warnings |
-| `scripts/render_iso.py` | PCF -> isometric PDF + `_welds.csv` + `_bom.csv` + `_cuts.csv` + `.dims.json`; **this is the batch renderer** -- pass any number of files/dirs in ONE invocation and the shared flags apply to all of them |
+| `scripts/render_iso.py` | PCF -> isometric PDF + `_welds.csv` + `_bom.csv` + `_cuts.csv` + `.dims.json` (plus opt-in `--zipmap` for `<stem>.zipmap.json`); **this is the batch renderer** -- pass any number of files/dirs in ONE invocation and the shared flags apply to all of them |
+| `scripts/reconcile_zipmap.py` | reconcile `<stem>.zipmap.json` against a qcdatabase.ai Zipmap upload response (rewrites `id` to authoritative auto-numbered `label`, records top-level `qcdb_sync`, and optionally writes `--emit-label-map`) |
 | `scripts/validate_pcf.py` | structure/geometry lint **plus the workspace check** (a stray archive is an ERROR); non-zero exit on errors (CI gate); `--no-workspace-check` lints PCFs only |
 | `scripts/weld_positions_to_canvas.py` | scale weld page positions to canvas pixels for weld-map upload |
 | `scripts/unpack_workspace.py` | restore a workspace delivered as a transport zip into the real folder tree (skips identical files, archives changed ones, `--delete-zip`) |
@@ -603,6 +604,39 @@ archives as PROBLEMs, `validate_pcf.py` exits non-zero on them,
 `hooks/no_zip_guard.py` denies the shell command that would make one.
 
 ## Uploading weld maps to QCDatabase.AI
+
+### Atomic Zipmap 1.1 path (preferred)
+
+Pass `--zipmap` to `render_iso.py` to emit `<stem>.zipmap.json` beside
+`<stem>.pdf` (requires PyMuPDF / `fitz`, imported lazily only when
+`--zipmap` is set):
+
+- `--zipmap-schema-id <UUID>` — target `MapItemSchema` UUID (default placeholder `"welds"`).
+- `--zipmap-dpi <N>` — display PNG raster DPI (default `150`, keeps PNG+PDF well under the 32 MB edge cap).
+- `--zipmap-field-map <FILE|dst=src,...>` — optional mapping for extra schema data fields (privileged keys like `status`/`label` are rejected).
+- `--zipmap-no-pdf` — emit PNG-only Zipmap (omits `pdf` and `pdf_b64`).
+
+Each weld is emitted as a point item (`x2 == x`, `y2 == y`) in top-left
+pixel coordinates with a stable `bim_component_id` (PCF
+`UNIQUE-COMPONENT-IDENTIFIER` if present, else deterministic
+`PCF:<stem>:<spool_or_MAIN>:W<nn>`) and populated `extracted_data`
+(`title_block`, `bill_of_materials`, `cut_list`).
+
+When the target project uses auto-numbering (`auto_rename=True`), reconcile
+the upload response back locally:
+
+```bash
+python scripts/reconcile_zipmap.py drawings/spool.zipmap.json upload_response.json \
+    --in-place --emit-label-map labels.json
+```
+
+This matches by `(schema_id, bim_component_id)` first (falling back to
+`(schema_id, source_id)`), updates each item's `id` to the authoritative
+returned `label`, stores a top-level `qcdb_sync` provenance block without
+polluting `map_items`, and optionally writes `{drawing_number: {source_or_bim_id: label}}`
+for downstream tools.
+
+### Legacy step-by-step MCP path
 
 QCDatabase.AI map items live in an HTML5-canvas coordinate space: pixels of
 the drawing's rendered image, origin TOP-LEFT, x right, y DOWN -- the same

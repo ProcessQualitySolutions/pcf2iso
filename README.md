@@ -73,13 +73,18 @@ the workflow.
   ends), sheared onto the isometric plane, with off-axis runs decomposed
   into dashed offset rectangles/cuboids. Persisted to an editable
   `.dims.json` sidecar for human override, stable across re-renders.
-- **Weld capture** -- every weld's provisional number, type
-  (shop/field/field-fit), joint, NPS, and page x/y (mm) captured during
-  the render pass and written to CSV, plus a canvas-pixel scaler for
-  weld-map upload via MCP to QC systems such as
-  [qcdatabase.ai](https://qcdatabase.ai). Weld *identity* stays in the
-  tracking system via `map_item_id` pull-back and 3D revision
-  reconciliation.
+- **Weld capture & Zipmap JSON 1.1** -- every weld's provisional number,
+  type (shop/field/field-fit), joint, NPS, and page x/y (mm) captured
+  during the render pass and written to CSV, plus opt-in `--zipmap` export
+  (`render_iso.py --zipmap`) emitting a self-contained `zipmap_json: "1.1"`
+  payload (150 DPI PNG, single-page PDF, title-block/BOM/cut-list
+  `extracted_data`, and point map items with stable `bim_component_id`)
+  for atomic upload to [qcdatabase.ai](https://qcdatabase.ai). After
+  upload, `scripts/reconcile_zipmap.py` syncs auto-numbered labels back
+  into the `.zipmap.json` (recording `qcdb_sync` provenance) and optionally
+  emits a flat `--emit-label-map` JSON for downstream weld logs/NDE tools.
+  Weld *identity* stays in the tracking system via `map_item_id` pull-back
+  and 3D revision reconciliation.
 - **Zip-free outputs, enforced** -- the deliverable is always the
   workspace folder tree, never an archive, guarded by `check_source.py`,
   `validate_pcf.py`, and the Claude Code PreToolUse hook
@@ -108,6 +113,9 @@ python scripts/pcf_info.py job1/source/            # per-file reconnaissance
 python scripts/split_by_key.py job1/source/        # manual survey of split keys
 python scripts/split_by_distance.py job1/source/line12.pcf --spool-key SPOOL-IDENTIFIER
 python scripts/render_iso.py job1/source/ --quadrant NE
+python scripts/render_iso.py job1/source/ --zipmap --zipmap-schema-id <SCHEMA_UUID>
+python scripts/reconcile_zipmap.py job1/drawings/line12.zipmap.json upload_resp.json \
+    --in-place --emit-label-map job1/labels.json
 python scripts/cut_lengths.py job1/source/ --csv job1/cuts.csv
 python scripts/split_pcf.py job1/source/line12.pcf --at weld:7 --names shop,field
 ```
