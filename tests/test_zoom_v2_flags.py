@@ -424,8 +424,8 @@ def test_tiein_flange_style_modes_and_dotless_suppression(
     assert [(w.x_mm, w.y_mm) for w in res.welds] == [(w.x_mm, w.y_mm) for w in base_res.welds]
 
     # Rich PCF has 5 flange welds (1 boundary WN flange + 4 valve-mating WN flanges) and 2 elbow welds
-    if style == "thin_bar_dotless":
-        assert len(drawn_weld_dots) == 2, "thin_bar_dotless must suppress all flange weld dots"
+    if style in ("thin_bar_dotless", "mustang_cone"):
+        assert len(drawn_weld_dots) == 2, f"{style} must suppress all flange weld dots"
     else:
         assert len(drawn_weld_dots) == 7
 

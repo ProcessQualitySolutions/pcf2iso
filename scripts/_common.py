@@ -241,8 +241,8 @@ def add_render_style_flags(parser: argparse.ArgumentParser) -> None:
                      help="socket-weld symbol style: classic (default), isogen_cup, ticks, or dotless")
 
     sim.add_argument("--sim-tiein-flange-style", dest="tiein_flange_style",
-                     choices=("default", "thin_bar_dotless", "mustang_bolted"), default=None,
-                     help="tie-in / bolted flange style: default, thin_bar_dotless, or mustang_bolted")
+                     choices=("default", "thin_bar_dotless", "mustang_bolted", "mustang_cone"), default=None,
+                     help="tie-in / bolted flange style: default, thin_bar_dotless, mustang_bolted, or mustang_cone")
 
     sim.add_argument("--sim-emit-distractors", dest="emit_distractors", action="store_true", default=False,
                      help="write <stem>_distractors.json with exact rendered non-weld distractor & flange tie-in coordinates")

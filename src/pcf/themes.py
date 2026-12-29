@@ -37,13 +37,13 @@ SHEET_THEMES: tuple[str, ...] = (
 )
 WELD_MARK_STYLES: tuple[str, ...] = ("default", "small_dot", "tick", "square", "x_mark")
 SW_STYLES: tuple[str, ...] = ("classic", "isogen_cup", "ticks", "dotless")
-TIEIN_FLANGE_STYLES: tuple[str, ...] = ("default", "thin_bar_dotless", "mustang_bolted")
+TIEIN_FLANGE_STYLES: tuple[str, ...] = ("default", "thin_bar_dotless", "mustang_bolted", "mustang_cone")
 FONT_STYLES: tuple[str, ...] = ("helvetica", "shx_cad", "hand_draft", "condensed")
 PIPE_SUPPORT_STYLES: tuple[str, ...] = (
     "twin_bar", "t_shoe", "ubolt_guide", "trunnion", "clevis_hanger",
 )
 FLOW_ARROW_STYLES: tuple[str, ...] = (
-    "tiny_inline", "bold_inline", "open_chevron", "offset_parallel", "slim_leadered",
+    "tiny_inline", "micro_inline", "bold_inline", "open_chevron", "offset_parallel", "slim_leadered",
 )
 BOM_SIDES: tuple[str, ...] = ("right", "left")
 INK_COLORS: dict[str, tuple[int, int, int]] = {
@@ -1426,8 +1426,16 @@ def draw_styled_tiein_flange(
         half *= 1.10
 
     bar_in = (face[0] - run[0] * gap, face[1] - run[1] * gap)
-    # Subtle pipe-to-flange-bar neck stroke
-    canvas.line(back, bar_in, width=0.45)
+    if style == "mustang_cone" and not is_blind and span > 0.8:
+        # Wood Group Mustang hollow-cone WN flange: crisp triangle from weld apex (back)
+        # flaring out to the thin flange bar (matches real Mustang / ISOGEN reducer-flange & valve-flange cones).
+        a_in = (bar_in[0] + across[0] * half, bar_in[1] + across[1] * half)
+        b_in = (bar_in[0] - across[0] * half, bar_in[1] - across[1] * half)
+        canvas.line(back, a_in, width=0.26)
+        canvas.line(back, b_in, width=0.26)
+    else:
+        # Subtle pipe-to-flange-bar neck stroke
+        canvas.line(back, bar_in, width=0.45)
 
     # Clear gasket face knockout first (unrecorded)
     with canvas.pdf.local_context():
@@ -2330,6 +2338,24 @@ def draw_flow_arrows(
             pdf.polygon(tri, style="DF")
             if hasattr(canvas, "record_distractor"):
                 canvas.record_distractor("flow_arrow", (mx, my), "tiny_inline")
+
+        elif arrow_style == "micro_inline":
+            # 1b) Ultra-compact Mustang-style solid inline flow triangle (~1.5-2.1 mm long on pipe)
+            total_len = rng.uniform(1.5, 2.1)
+            tip_len = total_len * 0.58
+            base_len = total_len * 0.42
+            w_half = rng.uniform(0.46, 0.64)
+            tip = (mx + dx * tip_len, my + dy * tip_len)
+            base = (mx - dx * base_len, my - dy * base_len)
+            tri = [
+                tip,
+                (base[0] + px * w_half, base[1] + py * w_half),
+                (base[0] - px * w_half, base[1] - py * w_half),
+            ]
+            pdf.set_line_width(0.14)
+            pdf.polygon(tri, style="DF")
+            if hasattr(canvas, "record_distractor"):
+                canvas.record_distractor("flow_arrow", (mx, my), "micro_inline")
 
         elif arrow_style == "bold_inline":
             # 2) Medium & large solid filled inline triangle (~3.8-6.0 mm long)

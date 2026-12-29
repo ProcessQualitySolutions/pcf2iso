@@ -1568,7 +1568,7 @@ def render_pdf(
             (weld.number, dot)
             for weld, dot in zip(welds, raw_dots)
             if weld.joint != "SW" and weld.source != "set-on" and weld.number in run_axes
-            and not (options.tiein_flange_style == "thin_bar_dotless" and weld.number in flange_weld_numbers)
+            and not (options.tiein_flange_style in ("thin_bar_dotless", "mustang_cone") and weld.number in flange_weld_numbers)
         ]
         if eligible:
             gap_rng = _rng_for(f"{seed_key}:weld_gaps")
@@ -1590,7 +1590,7 @@ def render_pdf(
         frame = outlet_frames.get(weld.number)
         weld_dots.append(dot)
         suppress_flange_dot = (
-            options.tiein_flange_style == "thin_bar_dotless"
+            options.tiein_flange_style in ("thin_bar_dotless", "mustang_cone")
             and weld.number in flange_weld_numbers
         )
         if not hide_all_weld_marks and not suppress_flange_dot:
