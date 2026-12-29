@@ -67,13 +67,19 @@ from .project import (
     working_dir_for,
 )
 from .render import (
+    DISTRACTOR_KINDS,
     BomLine,
     Callout,
+    DistractorPoint,
+    FlangeTieIn,
     RenderOptions,
     RenderResult,
     WeldPosition,
+    build_distractors_payload,
     render_pdf,
+    write_distractors_json,
 )
+from .themes import TIEIN_FLANGE_STYLES
 from .skeys import classify, connection_from_skey, is_pulled_bend, joint_from_skey, valve_subtype
 from .tracking import (
     DEFAULT_RECONCILE_TOLERANCE,
@@ -131,19 +137,19 @@ __all__ = [
     "ARCHIVE_SUFFIXES",
     "DEFAULT_RECONCILE_TOLERANCE", "DEFAULT_TARGET", "DEFAULT_WORKSPACE_NAME",
     "DEFAULT_ZIPMAP_DPI", "DEFAULT_ZIPMAP_SCHEMA_ID",
-    "DRAWINGS_DIR", "ITEM_DB_KEYS", "MAP_ITEM_ID_COLUMN", "OPTION_NUMBERS",
+    "DRAWINGS_DIR", "DISTRACTOR_KINDS", "ITEM_DB_KEYS", "MAP_ITEM_ID_COLUMN", "OPTION_NUMBERS",
     "PRIVILEGED_ITEM_KEYS",
-    "SOURCE_DIR", "WORKING_DIR", "ZIPMAP_VERSION", "ZIP_RULE",
+    "SOURCE_DIR", "TIEIN_FLANGE_STYLES", "WORKING_DIR", "ZIPMAP_VERSION", "ZIP_RULE",
     "AddedWeld", "AttrLine", "BomLine", "BranchInfo", "Callout",
     "CarriedWeld", "Component", "ConnectivityGraph", "Continuation", "CutPiece",
-    "Dimension", "EndInfo", "FlowArrow", "KeySurvey", "MapItem", "MergeError", "MergeResult",
+    "Dimension", "DistractorPoint", "EndInfo", "FlangeTieIn", "FlowArrow", "KeySurvey", "MapItem", "MergeError", "MergeResult",
     "PcfDocument", "Pipeline", "Point", "ProjectConfig", "RecordMatch",
     "RecordResult", "ReconcileResult", "RemovedWeld", "RenderOptions",
     "RenderResult", "SplitError", "SplitResult", "Weld", "WeldPosition",
     "aggregate_candidates", "archive_file", "best_split_key",
     "bore_to_inch", "bore_to_nps", "bounding_box",
     "build_continuation_map",
-    "build_cutlist", "build_split_options", "build_zipmap_document", "classify", "cohesive_keys",
+    "build_cutlist", "build_distractors_payload", "build_split_options", "build_zipmap_document", "classify", "cohesive_keys",
     "combine_file_options", "component_spools", "connection_from_skey",
     "count_field_welds",
     "coord_to_inch_factor", "coord_to_mm_factor",
@@ -168,5 +174,5 @@ __all__ = [
     "stray_archive_problem",
     "survey_report", "survey_split_keys", "valve_subtype",
     "weld_bim_component_id",
-    "working_dir_for", "write_document", "write_sidecar", "write_zipmap",
+    "working_dir_for", "write_distractors_json", "write_document", "write_sidecar", "write_zipmap",
 ]

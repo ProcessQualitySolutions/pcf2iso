@@ -273,6 +273,7 @@ def build_zipmap_document(
     dpi: int = DEFAULT_ZIPMAP_DPI,
     embed_pdf: bool = True,
     field_map: dict[str, str] | str | Path | None = None,
+    include_distractors: bool = False,
 ) -> dict[str, Any]:
     """Build a valid ``zipmap_json: "1.1"`` dictionary from a rendered PDF and RenderResult."""
     pdf_file = Path(pdf_path)
@@ -370,6 +371,38 @@ def build_zipmap_document(
         job=job,
         options=options,
     )
+    if include_distractors:
+        extracted_data["distractors_coord_system"] = "image_px_and_width_normalized_1000"
+        extracted_data["distractors"] = [
+            {
+                "kind": d.kind,
+                "subtype": d.subtype,
+                "x": round(max(0.0, min(float(width), d.x_mm * scale_x)), 2),
+                "y": round(max(0.0, min(float(height), d.y_mm * scale_y)), 2),
+                "x_norm": d.x,
+                "y_norm": d.y,
+                "x_mm": d.x_mm,
+                "y_mm": d.y_mm,
+            }
+            for d in result.distractors
+        ]
+        extracted_data["flange_tieins"] = [
+            {
+                "weld_number": t.weld_number,
+                "id": f"W{t.weld_number:02d}",
+                "x": round(max(0.0, min(float(width), t.x_mm * scale_x)), 2),
+                "y": round(max(0.0, min(float(height), t.y_mm * scale_y)), 2),
+                "x_norm": t.x,
+                "y_norm": t.y,
+                "x_mm": t.x_mm,
+                "y_mm": t.y_mm,
+                "joint": t.joint,
+                "label": t.label,
+                "nps": t.nps,
+                "reason": t.reason,
+            }
+            for t in result.flange_tieins
+        ]
 
     clean_schema_id = (schema_id or DEFAULT_ZIPMAP_SCHEMA_ID).strip()
     if not clean_schema_id:

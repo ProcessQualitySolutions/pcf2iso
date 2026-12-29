@@ -37,6 +37,7 @@ SHEET_THEMES: tuple[str, ...] = (
 )
 WELD_MARK_STYLES: tuple[str, ...] = ("default", "small_dot", "tick", "square", "x_mark")
 SW_STYLES: tuple[str, ...] = ("classic", "isogen_cup", "ticks", "dotless")
+TIEIN_FLANGE_STYLES: tuple[str, ...] = ("default", "thin_bar_dotless", "mustang_bolted")
 FONT_STYLES: tuple[str, ...] = ("helvetica", "shx_cad", "hand_draft", "condensed")
 PIPE_SUPPORT_STYLES: tuple[str, ...] = (
     "twin_bar", "t_shoe", "ubolt_guide", "trunnion", "clevis_hanger",
@@ -1387,6 +1388,248 @@ def draw_styled_sw_symbol(
     return False
 
 
+def draw_styled_tiein_flange(
+    canvas: Any,
+    style: str,
+    face: tuple[float, float],
+    back: tuple[float, float],
+    run: tuple[float, float],
+    across: tuple[float, float],
+    bar_mm: float,
+    *,
+    is_open_face: bool = False,
+    is_blind: bool = False,
+    is_slip_on: bool = False,
+) -> bool:
+    """Draw opt-in tie-in / bolted flange variants (``--sim-tiein-flange-style``).
+
+    Returns True when handled, False for ``default`` (leaving classic flange
+    rendering 100% untouched).
+
+    Styles:
+      - ``thin_bar_dotless``: Crisp thin perpendicular double-bars (``||``) with
+        a clean gasket gap on open/tie-in faces (and matching thin single bar on
+        mated pairs/valves so a bolted pair always forms a clean ``||`` without
+        4-bar overlap). Paired with weld-dot suppression on flange neck welds.
+      - ``mustang_bolted``: Crisp thin double-bars (``||``) plus short
+        perpendicular bolt-stud ticks bridging the outer ends across the gasket
+        gap (Mustang / refinery tie-point style).
+    """
+    if style == "default":
+        return False
+
+    span = math.hypot(face[0] - back[0], face[1] - back[1])
+    gap = 0.50 if span > 1.5 else 0.0
+    bar_w = 0.30 if style == "thin_bar_dotless" else 0.34
+    half = (bar_mm * 0.72) * 0.5
+    if is_slip_on:
+        half *= 1.10
+
+    bar_in = (face[0] - run[0] * gap, face[1] - run[1] * gap)
+    # Subtle pipe-to-flange-bar neck stroke
+    canvas.line(back, bar_in, width=0.45)
+
+    # Clear gasket face knockout first (unrecorded)
+    with canvas.pdf.local_context():
+        canvas.pdf.set_draw_color(255, 255, 255)
+        canvas.line(
+            (face[0] + across[0] * half, face[1] + across[1] * half),
+            (face[0] - across[0] * half, face[1] - across[1] * half),
+            width=max(0.55, gap * 1.15),
+            record=False,
+        )
+
+    def _draw_bar_at(pt: tuple[float, float], w: float = bar_w) -> tuple[tuple[float, float], tuple[float, float]]:
+        a = (pt[0] + across[0] * half, pt[1] + across[1] * half)
+        b = (pt[0] - across[0] * half, pt[1] - across[1] * half)
+        canvas.line(a, b, width=w)
+        return a, b
+
+    _draw_bar_at(bar_in)
+
+    bar_out: tuple[float, float] | None = None
+    if is_blind:
+        bar_out = (bar_in[0] - run[0] * 0.85, bar_in[1] - run[1] * 0.85)
+        _draw_bar_at(bar_out)
+    elif is_open_face:
+        # Open tie-in / nozzle / continuation face: draw mating flange bar
+        # across the gasket gap to form a crisp double-bar (||).
+        out_gap = gap if gap > 0.0 else 0.50
+        bar_out = (face[0] + run[0] * out_gap, face[1] + run[1] * out_gap)
+        _draw_bar_at(bar_out)
+
+    if style == "mustang_bolted" and not is_blind:
+        # Short perpendicular bolt-stud ticks bridging across the gasket gap at
+        # both ends of the flange bars (|==|) without intruding into valve centers.
+        bolt_reach = (gap if gap > 0.0 else 0.50) + 0.55
+        tick_frac = 0.78
+        for sgn in (-1.0, 1.0):
+            mid_b = (face[0] + across[0] * (half * tick_frac * sgn),
+                     face[1] + across[1] * (half * tick_frac * sgn))
+            p0 = (mid_b[0] - run[0] * bolt_reach, mid_b[1] - run[1] * bolt_reach)
+            p1 = (mid_b[0] + run[0] * bolt_reach, mid_b[1] + run[1] * bolt_reach)
+            canvas.line(p0, p1, width=0.22, record=False)
+
+    return True
+
+
+def draw_tiein_flange_annotations(
+    canvas: Any,
+    style: str,
+    doc: Any,
+    proj: Any,
+    comps: list[tuple[Any, str]],
+    flange_face_pts: dict[int, tuple[float, float, float]],
+    open_flange_ids: set[int],
+    weld_dots: list[tuple[float, float]],
+    draw_region: tuple[float, float, float, float],
+    seed_text: str,
+) -> None:
+    """Draw realistic bolt/gasket callout boxes (``F3 G4 B5`` / ``F10 B13 G14``)
+    and nearby ``CONT. ON`` / ``CONN. TO`` / ``TP-##`` tie-in text for
+    ``--sim-tiein-flange-style`` (``thin_bar_dotless`` | ``mustang_bolted``).
+
+    Zero phantom welds are added; every callout box center is recorded as an
+    ``inline_tag`` distractor.
+    """
+    if style == "default":
+        return
+
+    pdf = canvas.pdf
+    rng = _rng_for(f"{seed_text}:{style}:tiein_flanges")
+    rx, ry, rw, rh = draw_region
+    existing_labels = list(getattr(canvas, "label_boxes", ()))
+    placed_boxes: list[tuple[float, float, float, float]] = []
+
+    def _overlaps(bx: float, by: float, bw: float, bh: float, pad: float = 1.2) -> bool:
+        for ox, oy, ow, oh in placed_boxes + existing_labels:
+            if not (bx + bw + pad < ox or ox + ow + pad < bx or by + bh + pad < oy or oy + oh + pad < by):
+                return True
+        return False
+
+    def _place_box(anchor: tuple[float, float], bw: float, bh: float,
+                   pref_dir: tuple[float, float]) -> tuple[float, float] | None:
+        ox, oy = pref_dir
+        px, py = -oy, ox
+        candidates = [
+            (ox * 13.0 + px * 8.0, oy * 13.0 + py * 8.0),
+            (ox * 13.0 - px * 8.0, oy * 13.0 - py * 8.0),
+            (px * 14.0, py * 14.0),
+            (-px * 14.0, -py * 14.0),
+            (ox * 18.0, oy * 18.0),
+            (14.0, -13.0), (-14.0, -13.0), (14.0, 13.0), (-14.0, 13.0),
+            (22.0, -8.0), (-22.0, -8.0), (22.0, 8.0), (-22.0, 8.0),
+        ]
+        best: tuple[float, float, float] | None = None
+        for dx, dy in candidates:
+            tx = max(rx + 2.5, min(rx + rw - bw - 2.5, anchor[0] + dx - bw * 0.5))
+            ty = max(ry + 2.5, min(ry + rh - bh - 2.5, anchor[1] + dy - bh * 0.5))
+            cx, cy = tx + bw * 0.5, ty + bh * 0.5
+            d_w = min((math.hypot(cx - wx, cy - wy) for wx, wy in weld_dots), default=99.0)
+            ov = _overlaps(tx, ty, bw, bh)
+            if not ov and d_w >= 8.5:
+                return (tx, ty)
+            score = (0.0 if not ov else -60.0) + min(d_w, 16.0)
+            if best is None or score > best[0]:
+                best = (score, tx, ty)
+        if best is not None and best[0] > -55.0:
+            return (best[1], best[2])
+        return None
+
+    # Deduplicate by projected face position so bolted flange pairs get 1 callout
+    seen_faces: list[tuple[float, float]] = []
+    flange_entries: list[tuple[tuple[float, float], tuple[float, float], bool]] = []
+    for comp, _ref in comps:
+        face_pt = flange_face_pts.get(id(comp))
+        if face_pt is None:
+            continue
+        eps = list(getattr(comp, "end_points", ()) or ())
+        if len(eps) < 2:
+            continue
+        f2 = proj.page(face_pt)
+        if any(math.hypot(f2[0] - sf[0], f2[1] - sf[1]) < 3.0 for sf in seen_faces):
+            continue
+        seen_faces.append(f2)
+        e0, e1 = proj.page(eps[0].xyz), proj.page(eps[1].xyz)
+        back = e1 if math.hypot(f2[0] - e0[0], f2[1] - e0[1]) <= math.hypot(f2[0] - e1[0], f2[1] - e1[1]) else e0
+        dx, dy = f2[0] - back[0], f2[1] - back[1]
+        dl = math.hypot(dx, dy)
+        out_dir = (dx / dl, dy / dl) if dl > 1e-4 else (1.0, 0.0)
+        flange_entries.append((f2, out_dir, id(comp) in open_flange_ids))
+
+    if not flange_entries:
+        return
+
+    with pdf.local_context():
+        pdf.set_draw_color(0, 0, 0)
+        pdf.set_text_color(0, 0, 0)
+        pdf.set_fill_color(255, 255, 255)
+
+        for idx, (f2, out_dir, is_open) in enumerate(flange_entries):
+            # 1) Realistic bolt/gasket callout box: F3 G4 B5 / F10 B13 G14
+            base_n = rng.choice([3, 4, 5, 7, 10])
+            if rng.random() < 0.5:
+                fgb_text = f"F{base_n} G{base_n + 1} B{base_n + 2}"
+            else:
+                fgb_text = f"F{base_n} B{base_n + 3} G{base_n + 4}"
+            pdf.set_font("Helvetica", size=4.5)
+            tw = pdf.get_string_width(fgb_text)
+            bw, bh = max(16.5, tw + 2.8), 3.8
+            pos = _place_box(f2, bw, bh, out_dir)
+            if pos is not None:
+                tx, ty = pos
+                placed_boxes.append((tx, ty, bw, bh))
+                existing_labels.append((tx, ty, bw, bh))
+                if hasattr(canvas, "label_boxes"):
+                    canvas.label_boxes.append((tx, ty, bw, bh))
+                lx_end = tx + (bw if tx + bw < f2[0] else (0.0 if tx > f2[0] else bw * 0.5))
+                ly_end = ty + (bh if ty + bh < f2[1] else (0.0 if ty > f2[1] else bh * 0.5))
+                pdf.set_line_width(0.20)
+                pdf.line(f2[0], f2[1], lx_end, ly_end)
+                pdf.set_fill_color(255, 255, 255)
+                pdf.rect(tx, ty, bw, bh, style="DF")
+                pdf.set_font("Helvetica", size=4.5)
+                pdf.text(tx + (bw - tw) * 0.5, ty + 2.7, fgb_text)
+                if hasattr(canvas, "record_distractor"):
+                    canvas.record_distractor("inline_tag", (tx + bw * 0.5, ty + bh * 0.5), "flange_fgb_box")
+
+            # 2) For open / boundary tie-in flanges, place nearby CONT. ON / CONN. TO / TP-## text
+            if is_open:
+                tp_num = rng.randint(1, 39)
+                tie_variant = idx % 3
+                if tie_variant == 0:
+                    lines = [f"TP-{tp_num:02d}", f"CONN. TO NOZ N-{rng.randint(1, 9)}"]
+                elif tie_variant == 1:
+                    lines = [f"CONT. ON DWG {rng.randint(10, 49)}-{rng.randint(100, 999)}", f"TIE-IN TP-{tp_num:02d}"]
+                else:
+                    lines = [f"CONN. TO EXIST FLG", f"TP-{tp_num:02d}  EL +{rng.randint(10, 120)}'-{rng.randint(0, 11)}\""]
+                pdf.set_font("Helvetica", style="B", size=4.4)
+                max_w = max(pdf.get_string_width(ln) for ln in lines)
+                tbw, tbh = max(22.0, max_w + 3.0), 6.8
+                t_anchor = (f2[0] + out_dir[0] * 1.4, f2[1] + out_dir[1] * 1.4)
+                tpos = _place_box(t_anchor, tbw, tbh, out_dir)
+                if tpos is not None:
+                    tx, ty = tpos
+                    placed_boxes.append((tx, ty, tbw, tbh))
+                    existing_labels.append((tx, ty, tbw, tbh))
+                    if hasattr(canvas, "label_boxes"):
+                        canvas.label_boxes.append((tx, ty, tbw, tbh))
+                    lx_end = tx + (tbw if tx + tbw < t_anchor[0] else (0.0 if tx > t_anchor[0] else tbw * 0.5))
+                    ly_end = ty + (tbh if ty + tbh < t_anchor[1] else (0.0 if ty > t_anchor[1] else tbh * 0.5))
+                    pdf.set_line_width(0.18)
+                    pdf.line(t_anchor[0], t_anchor[1], lx_end, ly_end)
+                    if style == "mustang_bolted":
+                        pdf.set_fill_color(255, 255, 255)
+                        pdf.rect(tx, ty, tbw, tbh, style="DF")
+                    else:
+                        pdf.set_fill_color(255, 255, 255)
+                        pdf.rect(tx, ty, tbw, tbh, style="F")
+                    pdf.set_font("Helvetica", style="B", size=4.4)
+                    pdf.text(tx + 1.4, ty + 2.8, lines[0])
+                    pdf.set_font("Helvetica", size=4.1)
+                    pdf.text(tx + 1.4, ty + 5.7, lines[1])
+
+
 def draw_weld_root_gap(
     canvas: Any,
     dot: tuple[float, float],
@@ -1782,6 +2025,8 @@ def draw_pipe_support_symbols(
                 pdf.set_line_width(0.24)
                 pdf.rect(sq_x, sq_y, sw, sh, style="DF")
                 pdf.text(sq_x + 0.9, sq_y + 2.4, bom_square)
+                if hasattr(canvas, "record_distractor"):
+                    canvas.record_distractor("inline_tag", (sq_x + sw * 0.5, sq_y + sh * 0.5), "support_bom_box")
 
     for idx, (style, (mx, my), (ux, uy), (px, py), is_riser) in enumerate(assignments, start=1):
         pdf.set_draw_color(0, 0, 0)
@@ -1809,6 +2054,8 @@ def draw_pipe_support_symbols(
                 bom_square=str(rng.choice(["7", "4", "5", "S8"])),
                 force=True,
             )
+            if hasattr(canvas, "record_distractor"):
+                canvas.record_distractor("pipe_support", (mx, my), "twin_bar")
 
         elif style == "t_shoe":
             # 2) Underside triangular / T-shoe saddle bracket
@@ -1839,6 +2086,9 @@ def draw_pipe_support_symbols(
                 [f"S{rng.randint(10, 29)} / PIPE SHOE", f"PS-{rng.randint(1, 19):02d}-{rng.randint(10, 49)}"],
             ])
             _place_support_tag((mx, my + (0.0 if is_riser else 3.2)), tag_lines, force=True)
+            if hasattr(canvas, "record_distractor"):
+                sup_pt = (mx + (side * 1.5 if is_riser else 0.0), my + (0.0 if is_riser else 1.5))
+                canvas.record_distractor("pipe_support", sup_pt, "t_shoe")
 
         elif style == "ubolt_guide":
             # 3) Circle/loop U-bolt guide + perpendicular directional arrow
@@ -1867,6 +2117,8 @@ def draw_pipe_support_symbols(
                 [f"S{rng.randint(10, 24)}", "U-BOLT GUIDE"],
             ])
             _place_support_tag(a_tip, tag_lines, force=True)
+            if hasattr(canvas, "record_distractor"):
+                canvas.record_distractor("pipe_support", (mx, my), "ubolt_guide")
 
         elif style == "trunnion":
             # 4) Double-line trunnion / dummy support stub extending off elbow or riser
@@ -1916,6 +2168,11 @@ def draw_pipe_support_symbols(
                 ["DUMMY LEG", f"S{rng.randint(10, 28)} / PS-{rng.randint(1, 19):02d}"],
             ])
             _place_support_tag((end_x, end_y), tag_lines, force=True)
+            if hasattr(canvas, "record_distractor"):
+                trun_pt = (mx, my) if _far_from_welds((mx, my), weld_dots, min_d=5.5) else (
+                    0.5 * (mx + end_x), 0.5 * (my + end_y)
+                )
+                canvas.record_distractor("pipe_support", trun_pt, "trunnion")
 
         else:  # clevis_hanger
             # 5) Clevis hanger rod extending upward with top structural attachment bar
@@ -1940,6 +2197,8 @@ def draw_pipe_support_symbols(
                 f"HGR-{rng.randint(10, 99)}",
             ]
             _place_support_tag((top_x, top_y + rod_len * 0.45), tag_lines, force=True)
+            if hasattr(canvas, "record_distractor"):
+                canvas.record_distractor("pipe_support", (mx, my), "clevis_hanger")
 
         drawn_styles.append(style)
 
@@ -2069,6 +2328,8 @@ def draw_flow_arrows(
             ]
             pdf.set_line_width(0.18)
             pdf.polygon(tri, style="DF")
+            if hasattr(canvas, "record_distractor"):
+                canvas.record_distractor("flow_arrow", (mx, my), "tiny_inline")
 
         elif arrow_style == "bold_inline":
             # 2) Medium & large solid filled inline triangle (~3.8-6.0 mm long)
@@ -2085,6 +2346,8 @@ def draw_flow_arrows(
             ]
             pdf.set_line_width(0.24)
             pdf.polygon(tri, style="DF")
+            if hasattr(canvas, "record_distractor"):
+                canvas.record_distractor("flow_arrow", (mx, my), "bold_inline")
 
         elif arrow_style == "open_chevron":
             # 3) Hollow / open-vee inline chevron arrow (> or >> astride pipe)
@@ -2100,6 +2363,8 @@ def draw_flow_arrows(
                 w2 = (tail[0] - px * w_half, tail[1] - py * w_half)
                 pdf.line(w1[0], w1[1], tip[0], tip[1])
                 pdf.line(w2[0], w2[1], tip[0], tip[1])
+            if hasattr(canvas, "record_distractor"):
+                canvas.record_distractor("flow_arrow", (mx, my), "open_chevron")
 
         elif arrow_style == "offset_parallel":
             # 4) Offset parallel flow arrow floating ~4-6 mm beside the pipe
@@ -2125,6 +2390,8 @@ def draw_flow_arrows(
                 ],
                 style="DF",
             )
+            if hasattr(canvas, "record_distractor"):
+                canvas.record_distractor("flow_arrow", (cx, cy), "offset_parallel")
 
         else:  # slim_leadered
             # 5) Slim [1]/[2]-leadered inline flow arrow (clean inside twin dashed insulation)
@@ -2140,6 +2407,8 @@ def draw_flow_arrows(
             ]
             pdf.set_line_width(0.20)
             pdf.polygon(tri, style="DF")
+            if hasattr(canvas, "record_distractor"):
+                canvas.record_distractor("flow_arrow", (mx, my), "slim_leadered")
             lbl = str(rng.choice(["1", "2"]))
             side = rng.choice((-1.0, 1.0))
             pdf.set_font("Helvetica", size=4.4)
@@ -2153,6 +2422,8 @@ def draw_flow_arrows(
                 pdf.rect(bx, by, bw, bh, style="DF")
                 pdf.text(bx + 0.9, by + 2.3, lbl)
                 pdf.set_fill_color(0, 0, 0)
+                if hasattr(canvas, "record_distractor"):
+                    canvas.record_distractor("inline_tag", (bx + bw * 0.5, by + bh * 0.5), "flow_arrow_tag")
 
         drawn_styles.append(arrow_style)
 
@@ -2534,6 +2805,8 @@ def draw_dashed_continuations(
                 pdf.set_font("Helvetica", size=4.2)
                 lbl2 = f"E {rng.randint(1, 99)}'-{rng.randint(1, 11)}\"  EL +{rng.randint(10, 120)}'-{rng.randint(0, 11)}\""
                 pdf.text(tx + 1.5, ty + 6.6, lbl2)
+                if hasattr(canvas, "label_boxes"):
+                    canvas.label_boxes.append((tx, ty, bw, bh))
             else:
                 src_pt = (tx + (28.0 if side < 0 else 0.0), ty + 4.5)
                 _filled_leader_arrow((ex, ey), src_pt)
@@ -2548,6 +2821,10 @@ def draw_dashed_continuations(
                 ]
                 for li, ltxt in enumerate(lines):
                     pdf.text(tx, ty + li * 2.5, ltxt)
+                if hasattr(canvas, "label_boxes"):
+                    canvas.label_boxes.append((tx, ty - 2.0, 28.0, len(lines) * 2.6 + 2.0))
+        if "FLANGE" not in ctype and hasattr(canvas, "record_distractor"):
+            canvas.record_distractor("bare_continuation", (ex, ey), kind)
         drawn += 1
 
 
@@ -2593,6 +2870,8 @@ def draw_stacked_dim_chains(
             ],
             style="F",
         )
+        if hasattr(canvas, "record_distractor"):
+            canvas.record_distractor("dim_arrow", tip, "stacked_dim")
 
     # 1) Vertical stacked dimension chain offset right (or left) of the spool
     cx_candidates = [max_x + rng.uniform(16.0, 26.0), min_x - rng.uniform(16.0, 26.0)]
@@ -2937,6 +3216,8 @@ def draw_hard_distractors(
             pdf.set_line_width(0.32)
             pdf.set_dash_pattern(dash=3.5, gap=1.6)
             pdf.line(a_pt[0], a_pt[1], b_pt[0], b_pt[1])
+        if hasattr(canvas, "record_distractor"):
+            canvas.record_distractor("scope_line", (mx, my), "exist_new_line")
         # EXIST | NEW labels straddling opposite sides right beside the upper break-line tip
         end_lbl = a_pt if a_pt[1] < b_pt[1] else b_pt
         pdf.set_font("Helvetica", style="B", size=4.8)
@@ -2996,6 +3277,8 @@ def draw_hard_distractors(
             ttw = pdf.get_string_width(tag_txt)
             pdf.text(tag_cx - ttw * 0.5, tag_cy + 1.2, tag_txt)
             placed_rects.append((tag_cx - tw_tag - 1.0, tag_cy - th_tag - 1.0, 2 * tw_tag + 2.0, 2 * th_tag + 2.0))
+            if hasattr(canvas, "record_distractor"):
+                canvas.record_distractor("scope_line", (tag_cx, tag_cy), "ta_scope_tag")
 
     # 5) Non-process dummy pipe-support leg / trunnion shoe (0 welds)
     leg_spot = None
@@ -3015,6 +3298,8 @@ def draw_hard_distractors(
             pdf.set_fill_color(255, 255, 255)
             pdf.set_line_width(0.30)
             pdf.rect(mx - 1.15, my, 2.3, foot_y - my, style="DF")
+            if hasattr(canvas, "record_distractor"):
+                canvas.record_distractor("pipe_support", (mx, 0.5 * (my + foot_y)), "dummy_leg")
             # Horizontal baseplate shoe + ground-hatch ticks
             pdf.set_line_width(0.42)
             pdf.line(mx - 3.6, foot_y, mx + 3.6, foot_y)

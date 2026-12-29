@@ -53,11 +53,13 @@ text. See _plan_dim_geometry().
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass, field
 from datetime import date as _date
 from itertools import permutations
 from pathlib import Path
+from typing import Any
 
 from . import geometry
 from .continuations import Continuation
@@ -72,16 +74,18 @@ from .skeys import (classify, filter_symbol, is_annotation_symbol, is_blind_flan
                     is_instrument_valve, is_pulled_bend, is_slip_on_flange, is_weld_coupling,
                     looks_like_flange, valve_operator, valve_subtype)
 from .themes import (BOM_SIDES, FONT_STYLES, INK_COLORS, SHEET_THEMES,
-                     SW_STYLES, WELD_MARK_STYLES, _rng_for,
+                     SW_STYLES, TIEIN_FLANGE_STYLES, WELD_MARK_STYLES, _rng_for,
                      apply_spool_viewport, configure_pdf_font_style,
                      draw_cad_clutter, draw_cad_redlines,
                      draw_cyan_iso_pad_background, draw_dashed_continuations,
                      draw_flow_arrows, draw_hard_distractors,
                      draw_insulation_envelope, draw_offset_triangles,
                      draw_pipe_support_symbols, draw_stacked_dim_chains,
-                     draw_styled_sw_symbol, draw_styled_weld_symbol,
+                     draw_styled_sw_symbol, draw_styled_tiein_flange,
+                     draw_styled_weld_symbol,
                      draw_themed_bom_panel, draw_themed_border,
                      draw_themed_north_arrow, draw_themed_title_block,
+                     draw_tiein_flange_annotations,
                      draw_weld_root_gap, ink_rgb, theme_layout_regions)
 from .units import bore_to_nps, coord_to_inch_factor, format_feet_inches, format_nps
 from .welds import (GAP_COUPLING_MAX_INCHES, Weld, component_spools,
@@ -208,8 +212,10 @@ class RenderOptions:
     # production shop drawings).
     show_iso_grid: bool = False
     hide_weld_symbols: bool = False
+    degrade_no_weld_dots: bool = False  # hides BOTH BW dots AND SW ticks/brackets
     add_weld_gaps: bool = False      # explicit 1/8" / 3/32" / 3mm butt-weld root gap breaks
     sw_style: str = "classic"        # classic | isogen_cup | ticks | dotless
+    tiein_flange_style: str = "default"  # default | thin_bar_dotless | mustang_bolted
     thin_pipe: bool = False          # thinner CAD line width (~0.25-0.32 mm) on main pipe strokes
     font_style: str = "helvetica"    # helvetica | shx_cad | hand_draft | condensed
 
@@ -256,6 +262,41 @@ class Callout:
     leadered: bool
 
 
+DISTRACTOR_KINDS: tuple[str, ...] = (
+    "flow_arrow",
+    "pipe_support",
+    "valve_center",
+    "inline_tag",
+    "scope_line",
+    "dim_arrow",
+    "straight_pipe_mid",
+    "bare_continuation",
+)
+
+
+@dataclass
+class DistractorPoint:
+    kind: str        # one of DISTRACTOR_KINDS
+    x_mm: float      # page mm (top-left origin, y down) -- matches WeldPosition.x_mm
+    y_mm: float      # page mm (top-left origin, y down) -- matches WeldPosition.y_mm
+    x: float         # width-normalized 1000-unit canvas coord: x_mm * 1000 / page_width_mm
+    y: float         # width-normalized 1000-unit canvas coord: y_mm * 1000 / page_width_mm
+    subtype: str = ""  # optional context (e.g. twin_bar, bold_inline, BALL, material)
+
+
+@dataclass
+class FlangeTieIn:
+    weld_number: int
+    x_mm: float      # page mm (top-left origin, y down)
+    y_mm: float      # page mm (top-left origin, y down)
+    x: float         # width-normalized 1000-unit canvas coord
+    y: float         # width-normalized 1000-unit canvas coord
+    joint: str = ""
+    label: str = ""
+    nps: str = ""
+    reason: str = ""  # open_flange_boundary | continuation_flange
+
+
 @dataclass
 class RenderResult:
     pdf_path: Path
@@ -268,10 +309,79 @@ class RenderResult:
     callouts: list[Callout] = field(default_factory=list)
     continuations: list[Continuation] = field(default_factory=list)
     flow_arrows: list[FlowArrow] = field(default_factory=list)
+    distractors: list[DistractorPoint] = field(default_factory=list)
+    flange_tieins: list[FlangeTieIn] = field(default_factory=list)
     bom_truncated: bool = False
     cut_truncated: bool = False
     warnings: list[str] = field(default_factory=list)
     drawing_cut_labels: dict[int, str] | None = None
+
+
+def build_distractors_payload(result: RenderResult) -> dict[str, Any]:
+    """Build a JSON-serializable sidecar payload of welds, distractors, and
+    tie-in flange welds in width-normalized 1000-unit canvas coordinates
+    (plus exact page mm coordinates for downstream scan-degradation pipelines).
+    """
+    norm_scale = 1000.0 / float(result.page_width_mm) if result.page_width_mm > 0 else 1.0
+    welds_out = [
+        {
+            "weld_number": w.number,
+            "id": f"W{w.number:02d}",
+            "x": round(w.x_mm * norm_scale, 2),
+            "y": round(w.y_mm * norm_scale, 2),
+            "x_mm": w.x_mm,
+            "y_mm": w.y_mm,
+            "label": w.label,
+            "joint": w.joint or "",
+            "nps": w.nps,
+            "neighbors": w.neighbors,
+        }
+        for w in result.welds
+    ]
+    distractors_out = [
+        {
+            "kind": d.kind,
+            "subtype": d.subtype,
+            "x": d.x,
+            "y": d.y,
+            "x_mm": d.x_mm,
+            "y_mm": d.y_mm,
+        }
+        for d in result.distractors
+    ]
+    tieins_out = [
+        {
+            "weld_number": t.weld_number,
+            "id": f"W{t.weld_number:02d}",
+            "x": t.x,
+            "y": t.y,
+            "x_mm": t.x_mm,
+            "y_mm": t.y_mm,
+            "joint": t.joint,
+            "label": t.label,
+            "nps": t.nps,
+            "reason": t.reason,
+        }
+        for t in result.flange_tieins
+    ]
+    return {
+        "schema_version": "pcf2iso-distractors-v1",
+        "coord_system": "width_normalized_1000",
+        "norm_width": 1000.0,
+        "page_width_mm": result.page_width_mm,
+        "page_height_mm": result.page_height_mm,
+        "welds": welds_out,
+        "distractors": distractors_out,
+        "flange_tieins": tieins_out,
+    }
+
+
+def write_distractors_json(result: RenderResult, path: str | Path) -> Path:
+    """Serialize ``build_distractors_payload(result)`` to disk as JSON."""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(build_distractors_payload(result), indent=2), encoding="utf-8")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -949,6 +1059,11 @@ class _Canvas:
         self.dim_tracks: list[tuple[Vec2, Vec2, Vec2, float]] = []
         self.weld_boxes: list[tuple[float, float, float, float]] = []
         self.dim_extensions: list[tuple[Vec2, Vec2]] = []
+        self.distractors: list[tuple[str, float, float, str]] = []
+
+    def record_distractor(self, kind: str, pt: Vec2, subtype: str = "") -> None:
+        if math.isfinite(pt[0]) and math.isfinite(pt[1]):
+            self.distractors.append((kind, float(pt[0]), float(pt[1]), subtype))
 
     def line(self, a: Vec2, b: Vec2, width: float = 0.4, record: bool = True) -> None:
         self.pdf.set_line_width(width * self.line_weight_scale * self.pipe_weight_scale)
@@ -1250,6 +1365,8 @@ def render_pdf(
         raise ValueError(f"weld mark style must be one of {WELD_MARK_STYLES}")
     if options.sw_style not in SW_STYLES:
         raise ValueError(f"socket-weld style must be one of {SW_STYLES}")
+    if options.tiein_flange_style not in TIEIN_FLANGE_STYLES:
+        raise ValueError(f"tie-in flange style must be one of {TIEIN_FLANGE_STYLES}")
     if options.font_style not in FONT_STYLES:
         raise ValueError(f"font style must be one of {FONT_STYLES}")
     if options.dimension_style not in ("auto", "leader"):
@@ -1352,6 +1469,20 @@ def render_pdf(
 
     # ---- symbol pass -----------------------------------------------------
     flange_face_pts, planes, flanged_ports = _assembly_planes(doc, projector)
+    model_tol = geometry.model_tolerance(doc)
+    doc_open_ends = geometry.open_ends(doc)
+    open_flange_ids: set[int] = set()
+    continuation_flange_ids: set[int] = set()
+    for open_comp, open_pt in doc_open_ends:
+        f_pt = flange_face_pts.get(id(open_comp))
+        if f_pt is not None and geometry.dist(open_pt.xyz, f_pt) <= model_tol:
+            open_flange_ids.add(id(open_comp))
+    for cont in options.continuations:
+        for c_obj, _cref in comps:
+            f_pt = flange_face_pts.get(id(c_obj))
+            if f_pt is not None and geometry.dist(cont.point, f_pt) <= model_tol:
+                open_flange_ids.add(id(c_obj))
+                continuation_flange_ids.add(id(c_obj))
     cap_orientations = _cap_orientations(doc)
     olet_header_pts = _olet_header_points(doc)
     olet_branch_conn = _olet_branch_connected(doc)
@@ -1374,7 +1505,9 @@ def render_pdf(
                                          flange_face_pts, flange_bar_mm,
                                          olet_header_pts, olet_branch_conn,
                                          reducer_runs, planes, flanged_ports,
-                                         mat_desc, cap_orientations)
+                                         mat_desc, cap_orientations,
+                                         tiein_flange_style=options.tiein_flange_style,
+                                         open_flange_ids=open_flange_ids)
             except Exception as exc:  # defensive: a bad record must not kill the sheet
                 warnings.append(f"component {idx} ({comp.type}): not drawn ({exc})")
                 anchor = None
@@ -1394,12 +1527,26 @@ def render_pdf(
     else:
         welds = derive_welds(doc, detect_ffw=options.detect_ffw,
                              spool_key=options.spool_key)
-    model_tol = geometry.model_tolerance(doc)
     outlet_frames = _olet_outlet_weld_frames(welds, comps, anchors, olet_header_pts,
                                         projector, model_tol)
     weld_positions: list[WeldPosition] = []
     weld_dots: list[Vec2] = []
     pipe_ink = (195, 25, 25) if options.color_cad_layers else base_ink
+
+    # Identify welds belonging to flanges (for dotless tie-in flanges & flange_tieins)
+    flange_comps = [c for c, _r in comps if id(c) in flange_face_pts or classify(c.type) == "FLANGE"]
+    flange_weld_numbers: set[int] = set()
+    tiein_weld_reasons: dict[int, str] = {}
+    for weld in welds:
+        for fcomp in flange_comps:
+            if any(geometry.dist(weld.xyz, ep.xyz) <= model_tol for ep in fcomp.end_points):
+                flange_weld_numbers.add(weld.number)
+                if id(fcomp) in open_flange_ids:
+                    reason = ("continuation_flange"
+                              if id(fcomp) in continuation_flange_ids
+                              else "open_flange_boundary")
+                    tiein_weld_reasons.setdefault(weld.number, reason)
+                break
 
     # Precompute weld page dots and inline run axes when V6 sim weld flags are active
     raw_dots: list[Vec2] = []
@@ -1414,12 +1561,14 @@ def render_pdf(
             if axis is not None:
                 run_axes[weld.number] = axis
 
+    hide_all_weld_marks = options.hide_weld_symbols or options.degrade_no_weld_dots
     gapped_welds: set[int] = set()
-    if options.add_weld_gaps and not options.hide_weld_symbols:
+    if options.add_weld_gaps and not hide_all_weld_marks:
         eligible = [
             (weld.number, dot)
             for weld, dot in zip(welds, raw_dots)
             if weld.joint != "SW" and weld.source != "set-on" and weld.number in run_axes
+            and not (options.tiein_flange_style == "thin_bar_dotless" and weld.number in flange_weld_numbers)
         ]
         if eligible:
             gap_rng = _rng_for(f"{seed_key}:weld_gaps")
@@ -1440,7 +1589,11 @@ def render_pdf(
     for weld, dot in zip(welds, raw_dots):
         frame = outlet_frames.get(weld.number)
         weld_dots.append(dot)
-        if not options.hide_weld_symbols:
+        suppress_flange_dot = (
+            options.tiein_flange_style == "thin_bar_dotless"
+            and weld.number in flange_weld_numbers
+        )
+        if not hide_all_weld_marks and not suppress_flange_dot:
             if weld.number in gapped_welds:
                 canvas.weld_boxes.append((dot[0] - 1.5, dot[1] - 1.5, 3.0, 3.0))
                 along = run_axes[weld.number]
@@ -1519,6 +1672,10 @@ def render_pdf(
         if not cont.label:
             continue
         _draw_continuation(canvas, projector, cont, doc, options, draw_centre)
+        if not any(geometry.dist(cont.point, fp) <= model_tol
+                   for fp in flange_face_pts.values()):
+            canvas.record_distractor("bare_continuation", projector.page(cont.point),
+                                     "native_continuation")
         drawn_continuations.append(cont)
         if not cont.resolved:
             warnings.append(
@@ -1590,6 +1747,8 @@ def render_pdf(
                                   every_instance=options.balloon_every_instance,
                                   weld_dots=weld_dots,
                                   mat_item_codes=mat_item_codes)
+        for c in callouts:
+            canvas.record_distractor("inline_tag", (c.x_mm, c.y_mm), c.kind)
 
     if canvas.crowded_callouts:
         items = ", ".join(dict.fromkeys(canvas.crowded_callouts))
@@ -1623,6 +1782,19 @@ def render_pdf(
                               seed_key, proj=projector, comps=comps)
     if options.add_redlines:
         draw_cad_redlines(canvas, base_draw_region, weld_dots, seed_key)
+    if options.tiein_flange_style != "default":
+        draw_tiein_flange_annotations(
+            canvas,
+            options.tiein_flange_style,
+            doc,
+            projector,
+            comps,
+            flange_face_pts,
+            open_flange_ids,
+            weld_dots,
+            base_draw_region,
+            seed_key,
+        )
 
     # ---- furniture ----------------------------------------------------------
     if base_ink != (0, 0, 0) and options.sheet_theme == "simplified_redliner":
@@ -1704,6 +1876,85 @@ def render_pdf(
                                        _item_sort_key(r["item"])))
     ]
 
+    # ---- finalize exact distractor & tie-in flange coordinates -------------
+    norm_scale = 1000.0 / float(page_w)
+    weld_norm_pts = [(w.x_mm * norm_scale, w.y_mm * norm_scale) for w in weld_positions]
+
+    # Straight pipe midpoints >= 35 canvas units from every weld
+    min_pipe_mid_mm = 35.0 * page_w / 1000.0
+    bx, by, bw, bh = base_draw_region
+    for comp, _ref in comps:
+        if classify(comp.type) != "PIPE" or len(comp.end_points) < 2:
+            continue
+        p0 = projector.page(comp.end_points[0].xyz)
+        p1 = projector.page(comp.end_points[-1].xyz)
+        if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 4.0:
+            continue
+        for frac in (0.5, 0.35, 0.65, 0.25, 0.75):
+            cand = (p0[0] + (p1[0] - p0[0]) * frac, p0[1] + (p1[1] - p0[1]) * frac)
+            if not (bx <= cand[0] <= bx + bw and by <= cand[1] <= by + bh):
+                continue
+            if all(math.hypot(cand[0] - wx, cand[1] - wy) >= min_pipe_mid_mm
+                   for wx, wy in weld_dots):
+                canvas.record_distractor("straight_pipe_mid", cand, "pipe_run")
+                break
+
+    # Bare open pipe ends with no flange and no weld at the boundary
+    for open_comp, open_pt in doc_open_ends:
+        if id(open_comp) in flange_face_pts:
+            continue
+        if classify(open_comp.type) != "PIPE":
+            continue
+        canvas.record_distractor("bare_continuation", projector.page(open_pt.xyz),
+                                 "bare_pipe_end")
+
+    min_clear_by_kind = {
+        "straight_pipe_mid": 35.0,
+        "bare_continuation": 10.0,
+        "valve_center": 4.0,
+    }
+    distractors_out: list[DistractorPoint] = []
+    seen_by_kind: dict[str, list[tuple[float, float]]] = {}
+    for kind, x_mm_raw, y_mm_raw, subtype in canvas.distractors:
+        if kind not in DISTRACTOR_KINDS:
+            continue
+        if not (0.0 <= x_mm_raw <= page_w and 0.0 <= y_mm_raw <= page_h):
+            continue
+        x_norm = round(x_mm_raw * norm_scale, 2)
+        y_norm = round(y_mm_raw * norm_scale, 2)
+        min_clear = min_clear_by_kind.get(kind, 6.0)
+        if any(math.hypot(x_norm - wx, y_norm - wy) < min_clear
+               for wx, wy in weld_norm_pts):
+            continue
+        prev = seen_by_kind.setdefault(kind, [])
+        if any(math.hypot(x_norm - px, y_norm - py) < 2.0 for px, py in prev):
+            continue
+        prev.append((x_norm, y_norm))
+        distractors_out.append(DistractorPoint(
+            kind=kind,
+            x_mm=round(x_mm_raw, 2),
+            y_mm=round(y_mm_raw, 2),
+            x=x_norm,
+            y=y_norm,
+            subtype=subtype,
+        ))
+
+    flange_tieins_out: list[FlangeTieIn] = [
+        FlangeTieIn(
+            weld_number=w.number,
+            x_mm=w.x_mm,
+            y_mm=w.y_mm,
+            x=round(w.x_mm * norm_scale, 2),
+            y=round(w.y_mm * norm_scale, 2),
+            joint=w.joint or "",
+            label=w.label,
+            nps=w.nps,
+            reason=tiein_weld_reasons[w.number],
+        )
+        for w in weld_positions
+        if w.number in tiein_weld_reasons
+    ]
+
     return RenderResult(
         pdf_path=output_path,
         page_width_mm=page_w,
@@ -1716,6 +1967,8 @@ def render_pdf(
         callouts=callouts,
         continuations=drawn_continuations,
         flow_arrows=native_flow_arrows,
+        distractors=distractors_out,
+        flange_tieins=flange_tieins_out,
         bom_truncated=bom_truncated,
         cut_truncated=False,  # overflow rows are included on continuation pages
         warnings=warnings,
@@ -2273,6 +2526,8 @@ def _draw_component(canvas: _Canvas, proj: Projector, comp: Component,
                     flanged_ports: set[tuple[int, int]] | None = None,
                     material_description: str | None = None,
                     cap_orientations: dict[int, tuple[Vec3, Vec3]] | None = None,
+                    tiein_flange_style: str = "default",
+                    open_flange_ids: set[int] | None = None,
                     ) -> Vec2 | None:
     desc = comp.description or material_description
     across = (planes or {}).get(id(comp))
@@ -2293,7 +2548,9 @@ def _draw_component(canvas: _Canvas, proj: Projector, comp: Component,
         face = proj.page(face_pt)
         face_first = _v2_len(_v2_sub(face, eps[0])) <= _v2_len(_v2_sub(face, eps[1]))
         _draw_flange(canvas, proj, eps[0], eps[1], comp, face_first, flange_bar_mm,
-                     across, desc)
+                     across, desc,
+                     tiein_flange_style=tiein_flange_style,
+                     is_open_face=bool(open_flange_ids and id(comp) in open_flange_ids))
         return _v2_mid(eps[0], eps[1])
 
     if cls == "PIPE":
@@ -2341,6 +2598,8 @@ def _draw_component(canvas: _Canvas, proj: Projector, comp: Component,
         if len(eps) >= 2:
             mid = cps[0] if cps else _v2_mid(eps[0], eps[1])
             _draw_valve(canvas, proj, eps, mid, comp, across, flanged_ports, desc)
+            canvas.record_distractor("valve_center", mid,
+                                     valve_subtype(desc, comp.skey) or "VALVE")
             return mid
 
     elif cls == "FLANGE":
@@ -2348,7 +2607,9 @@ def _draw_component(canvas: _Canvas, proj: Projector, comp: Component,
         # or point-only flange record).
         if len(eps) >= 2:
             _draw_flange(canvas, proj, eps[0], eps[1], comp, True, flange_bar_mm,
-                         across, desc)
+                         across, desc,
+                         tiein_flange_style=tiein_flange_style,
+                         is_open_face=bool(open_flange_ids and id(comp) in open_flange_ids))
             return _v2_mid(eps[0], eps[1])
         if len(eps) == 1:
             face_axis = across or _axis_screen_dirs(proj)[2]
@@ -2441,6 +2702,7 @@ def _draw_component(canvas: _Canvas, proj: Projector, comp: Component,
                 (at[0] - size, at[1] - size), (at[0] + size, at[1] - size),
                 (at[0] + size, at[1] + size), (at[0] - size, at[1] + size),
             ], width=0.3, close=True)
+            canvas.record_distractor("pipe_support", at, "pcf_support")
             return at
 
     elif cls == "FILTER" and len(eps) >= 2:
@@ -2551,7 +2813,9 @@ _FLANGE_GASKET_GAP_MM = 0.55
 def _draw_flange(canvas: _Canvas, proj: Projector, e0: Vec2, e1: Vec2,
                  comp: Component, face_first: bool, bar_mm: float,
                  across: Vec2 | None = None,
-                 description: str | None = None) -> None:
+                 description: str | None = None,
+                 tiein_flange_style: str = "default",
+                 is_open_face: bool = False) -> None:
     """Flange body plus one long iso-plane bar just behind the gasket face.
 
     The bar goes on the *flanged* end only -- the welded end is just a butt
@@ -2571,15 +2835,29 @@ def _draw_flange(canvas: _Canvas, proj: Projector, e0: Vec2, e1: Vec2,
     run = _v2_norm(_v2_sub(face, back))
     if run == (0.0, 0.0):
         run = (1.0, 0.0)
+    across = across or _iso_cross_dir(proj, run)
+    description = description or comp.description
+    if tiein_flange_style != "default":
+        if draw_styled_tiein_flange(
+            canvas,
+            tiein_flange_style,
+            face,
+            back,
+            run,
+            across,
+            bar_mm,
+            is_open_face=is_open_face,
+            is_blind=is_blind_flange(comp.type, description, comp.skey),
+            is_slip_on=is_slip_on_flange(description),
+        ):
+            return
     # A flange drawn shorter than the gap itself keeps its full body: better
     # a joint with no gasket gap than a flange with no body.
     gap = (_FLANGE_GASKET_GAP_MM
            if _v2_len(_v2_sub(face, back)) > 3 * _FLANGE_GASKET_GAP_MM else 0.0)
     bar_at = _v2_sub(face, _v2_scale(run, gap))
     canvas.line(back, bar_at, width=0.55)
-    across = across or _iso_cross_dir(proj, run)
     half = bar_mm / 2
-    description = description or comp.description
     if is_slip_on_flange(description):
         half *= 1.15
     # Knock the joint clear first, so a neighbour drawn earlier through this
@@ -3269,6 +3547,7 @@ def _render_dim(canvas: _Canvas, geom: dict) -> None:
         canvas.line(p, q, width=0.2)  # recorded: later dims avoid it
     for tip, direction in geom["arrows"]:
         _draw_arrowhead(canvas, tip, direction)
+        canvas.record_distractor("dim_arrow", tip, "iso_dim")
     edge = _dim_leader_edge(geom)
     if edge is not None and _v2_len(_v2_sub(geom["leader"], edge)) > 0.6:
         canvas.line(edge, geom["leader"], width=0.15)
@@ -3685,6 +3964,7 @@ def _draw_native_flow_arrows(
                         pdf.set_line_width(0.2 * canvas.line_weight_scale)
                         pdf.polygon(tri, style="DF")
                     canvas.label_boxes.append((at[0] - 2.6, at[1] - 2.6, 5.2, 5.2))
+                    canvas.record_distractor("flow_arrow", at, "native_inline_bidir")
                 else:
                     tip = (at[0] + d2[0] * 1.9, at[1] + d2[1] * 1.9)
                     base = (at[0] - d2[0] * 1.7, at[1] - d2[1] * 1.7)
@@ -3696,6 +3976,7 @@ def _draw_native_flow_arrows(
                     pdf.set_line_width(0.2 * canvas.line_weight_scale)
                     pdf.polygon(tri, style="DF")
                     canvas.label_boxes.append((at[0] - 2.2, at[1] - 2.2, 4.4, 4.4))
+                    canvas.record_distractor("flow_arrow", at, "native_inline")
             else:
                 # Component-level FLOW: parallel offset arrow clear of the body
                 # and opposite any valve spindle/operator.
@@ -3741,6 +4022,7 @@ def _draw_native_flow_arrows(
                     min(xs) - 1.0, min(ys) - 1.0,
                     (max(xs) - min(xs)) + 2.0, (max(ys) - min(ys)) + 2.0,
                 ))
+                canvas.record_distractor("flow_arrow", centre, "native_offset")
 
 
 def _draw_arrowhead(canvas: _Canvas, tip: Vec2, direction: Vec2) -> None:

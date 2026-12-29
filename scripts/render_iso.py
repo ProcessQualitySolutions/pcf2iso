@@ -70,6 +70,7 @@ from _common import (
     add_render_style_flags,
     render_style_overrides,
     collect_pcf_files,
+    distractors_json_path,
     load_or_exit,
     parse_properties,
     print_workspace_guard,
@@ -90,6 +91,7 @@ from pcf import (  # noqa: E402
     log_to_wiki,
     parse_field_map,
     save_config,
+    write_distractors_json,
     write_zipmap,
 )
 
@@ -343,6 +345,10 @@ def main(argv=None) -> int:
         print(f"  cuts     {cuts_path} ({len(result.cut_pieces)} pieces)")
         print(f"  dims     {dims_path} "
               f"({sum(1 for d in result.dimensions if not d.suppressed)} shown)")
+        if args.emit_distractors:
+            dist_path = write_distractors_json(result, distractors_json_path(pdf_path))
+            print(f"  distract {dist_path} ({len(result.distractors)} distractors, "
+                  f"{len(result.flange_tieins)} flange_tieins)")
         if args.zipmap:
             resolved_opts = resolve_render_options(path, per_file)
             if not resolved_opts.drawing_no:
@@ -357,6 +363,7 @@ def main(argv=None) -> int:
                     dpi=args.zipmap_dpi,
                     embed_pdf=not args.zipmap_no_pdf,
                     field_map=zipmap_field_map,
+                    include_distractors=bool(args.emit_distractors),
                 )
             except (ValueError, RuntimeError) as exc:
                 parser.error(f"{path.name}: {exc}")

@@ -213,6 +213,11 @@ def add_render_style_flags(parser: argparse.ArgumentParser) -> None:
     sim.add_argument("--hide-weld-symbols", dest="hide_weld_symbols", action="store_true", default=None,
                      help=argparse.SUPPRESS)
 
+    sim.add_argument("--degrade-no-weld-dots", dest="degrade_no_weld_dots", action="store_true", default=None,
+                     help="hide BOTH BW weld dots AND SW socket ticks/brackets while preserving ground-truth weld coordinates")
+    sim.add_argument("--sim-no-weld-dots", dest="degrade_no_weld_dots", action="store_true", default=None,
+                     help=argparse.SUPPRESS)
+
     sim.add_argument("--sim-spool-scale", dest="spool_scale", type=float, metavar="FACTOR",
                      help="scale piping spool within the drawing viewport, 0.50-1.05 (default 1.0)")
     sim.add_argument("--spool-scale", dest="spool_scale", type=float, metavar="FACTOR",
@@ -235,6 +240,15 @@ def add_render_style_flags(parser: argparse.ArgumentParser) -> None:
                      choices=("classic", "isogen_cup", "ticks", "dotless"), default=None,
                      help="socket-weld symbol style: classic (default), isogen_cup, ticks, or dotless")
 
+    sim.add_argument("--sim-tiein-flange-style", dest="tiein_flange_style",
+                     choices=("default", "thin_bar_dotless", "mustang_bolted"), default=None,
+                     help="tie-in / bolted flange style: default, thin_bar_dotless, or mustang_bolted")
+
+    sim.add_argument("--sim-emit-distractors", dest="emit_distractors", action="store_true", default=False,
+                     help="write <stem>_distractors.json with exact rendered non-weld distractor & flange tie-in coordinates")
+    sim.add_argument("--emit-distractors", dest="emit_distractors", action="store_true", default=False,
+                     help=argparse.SUPPRESS)
+
     sim.add_argument("--sim-thin-pipe", dest="thin_pipe", action="store_true", default=None,
                      help="render main process pipe strokes with thinner CAD line width (~0.25-0.32 mm)")
 
@@ -250,8 +264,8 @@ def render_style_overrides(args: argparse.Namespace) -> dict:
             "add_pipe_supports", "add_flow_arrows", "add_continuations",
             "add_insulation", "add_offset_triangles", "heavy_dim_arrows", "blank_bom",
             "add_distractors", "add_redlines",
-            "show_iso_grid", "hide_weld_symbols",
-            "add_weld_gaps", "sw_style", "thin_pipe", "font_style",
+            "show_iso_grid", "hide_weld_symbols", "degrade_no_weld_dots",
+            "add_weld_gaps", "sw_style", "tiein_flange_style", "thin_pipe", "font_style",
             "spool_scale", "spool_offset_x", "spool_offset_y")
     out = {key: getattr(args, key) for key in keys if getattr(args, key, None) is not None}
     if getattr(args, "hide_cut_table", None):
@@ -282,6 +296,10 @@ def bom_csv_path(pdf_path: Path) -> Path:
 
 def cuts_csv_path(pdf_path: Path) -> Path:
     return pdf_path.with_name(pdf_path.stem + "_cuts.csv")
+
+
+def distractors_json_path(pdf_path: Path) -> Path:
+    return pdf_path.with_name(pdf_path.stem + "_distractors.json")
 
 
 def write_welds_csv(result, path: Path) -> Path:
