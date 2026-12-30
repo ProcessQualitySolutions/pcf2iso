@@ -68,6 +68,7 @@ from .project import (
 )
 from .render import (
     DISTRACTOR_KINDS,
+    OPT_IN_DISTRACTOR_KINDS,
     BomLine,
     Callout,
     DistractorPoint,
@@ -76,10 +77,16 @@ from .render import (
     RenderResult,
     WeldPosition,
     build_distractors_payload,
+    build_welds_payload,
     render_pdf,
     write_distractors_json,
+    write_welds_json,
 )
-from .themes import TIEIN_FLANGE_STYLES
+from .themes import (
+    BOLTED_SUPPORT_STYLES,
+    TIEIN_FLANGE_STYLES,
+    WELDED_SUPPORT_STYLES,
+)
 from .skeys import classify, connection_from_skey, is_pulled_bend, joint_from_skey, valve_subtype
 from .tracking import (
     DEFAULT_RECONCILE_TOLERANCE,
@@ -138,8 +145,8 @@ __all__ = [
     "DEFAULT_RECONCILE_TOLERANCE", "DEFAULT_TARGET", "DEFAULT_WORKSPACE_NAME",
     "DEFAULT_ZIPMAP_DPI", "DEFAULT_ZIPMAP_SCHEMA_ID",
     "DRAWINGS_DIR", "DISTRACTOR_KINDS", "ITEM_DB_KEYS", "MAP_ITEM_ID_COLUMN", "OPTION_NUMBERS",
-    "PRIVILEGED_ITEM_KEYS",
-    "SOURCE_DIR", "TIEIN_FLANGE_STYLES", "WORKING_DIR", "ZIPMAP_VERSION", "ZIP_RULE",
+    "OPT_IN_DISTRACTOR_KINDS", "PRIVILEGED_ITEM_KEYS",
+    "BOLTED_SUPPORT_STYLES", "SOURCE_DIR", "TIEIN_FLANGE_STYLES", "WELDED_SUPPORT_STYLES", "WORKING_DIR", "ZIPMAP_VERSION", "ZIP_RULE",
     "AddedWeld", "AttrLine", "BomLine", "BranchInfo", "Callout",
     "CarriedWeld", "Component", "ConnectivityGraph", "Continuation", "CutPiece",
     "Dimension", "DistractorPoint", "EndInfo", "FlangeTieIn", "FlowArrow", "KeySurvey", "MapItem", "MergeError", "MergeResult",
@@ -149,7 +156,7 @@ __all__ = [
     "aggregate_candidates", "archive_file", "best_split_key",
     "bore_to_inch", "bore_to_nps", "bounding_box",
     "build_continuation_map",
-    "build_cutlist", "build_distractors_payload", "build_split_options", "build_zipmap_document", "classify", "cohesive_keys",
+    "build_cutlist", "build_distractors_payload", "build_split_options", "build_welds_payload", "build_zipmap_document", "classify", "cohesive_keys",
     "combine_file_options", "component_spools", "connection_from_skey",
     "count_field_welds",
     "coord_to_inch_factor", "coord_to_mm_factor",
@@ -174,5 +181,5 @@ __all__ = [
     "stray_archive_problem",
     "survey_report", "survey_split_keys", "valve_subtype",
     "weld_bim_component_id",
-    "working_dir_for", "write_distractors_json", "write_document", "write_sidecar", "write_zipmap",
+    "working_dir_for", "write_distractors_json", "write_document", "write_sidecar", "write_welds_json", "write_zipmap",
 ]

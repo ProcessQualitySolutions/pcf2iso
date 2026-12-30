@@ -76,6 +76,7 @@ from _common import (
     print_workspace_guard,
     render_artifacts,
     resolve_render_options,
+    welds_json_path,
 )
 
 from pcf import (  # noqa: E402
@@ -92,6 +93,7 @@ from pcf import (  # noqa: E402
     parse_field_map,
     save_config,
     write_distractors_json,
+    write_welds_json,
     write_zipmap,
 )
 
@@ -345,6 +347,15 @@ def main(argv=None) -> int:
         print(f"  cuts     {cuts_path} ({len(result.cut_pieces)} pieces)")
         print(f"  dims     {dims_path} "
               f"({sum(1 for d in result.dimensions if not d.suppressed)} shown)")
+        if args.emit_welds:
+            resolved_w_opts = resolve_render_options(path, per_file)
+            wjson_path = write_welds_json(
+                result,
+                welds_json_path(pdf_path),
+                doc=doc,
+                options=resolved_w_opts,
+            )
+            print(f"  wjson    {wjson_path} ({len(result.welds)} welds)")
         if args.emit_distractors:
             dist_path = write_distractors_json(result, distractors_json_path(pdf_path))
             print(f"  distract {dist_path} ({len(result.distractors)} distractors, "

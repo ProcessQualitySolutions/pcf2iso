@@ -249,12 +249,37 @@ def add_render_style_flags(parser: argparse.ArgumentParser) -> None:
     sim.add_argument("--emit-distractors", dest="emit_distractors", action="store_true", default=False,
                      help=argparse.SUPPRESS)
 
+    sim.add_argument("--emit-welds", dest="emit_welds", action="store_true", default=False,
+                     help="write <stem>_welds.json with exact ground-truth weld coordinates and metadata")
+    sim.add_argument("--sim-emit-welds", dest="emit_welds", action="store_true", default=False,
+                     help=argparse.SUPPRESS)
+
     sim.add_argument("--sim-thin-pipe", dest="thin_pipe", action="store_true", default=None,
                      help="render main process pipe strokes with thinner CAD line width (~0.25-0.32 mm)")
 
     sim.add_argument("--sim-font-style", dest="font_style",
                      choices=("helvetica", "shx_cad", "hand_draft", "condensed"), default=None,
                      help="CAD lettering style: helvetica (default), shx_cad, hand_draft, or condensed")
+
+    sim.add_argument("--sim-hand-x-welds", dest="hand_x_welds", action="store_true", default=None,
+                     help="render each weld joint as a hand-drawn jittered X crossing the pipe centerline")
+
+    sim.add_argument("--sim-pipe-item-boxes", dest="add_pipe_item_boxes", action="store_true", default=None,
+                     help="place 2-4 small square pipe item-number callout boxes ([1], [2], [3]) on straight pipe runs (0 welds)")
+
+    sim.add_argument("--sim-detail-inset", dest="add_detail_inset", action="store_true", default=None,
+                     help="draw a miniature orthographic structural support detail box in a clear corner/margin (0 welds)")
+
+    sim.add_argument("--sim-mixed-stroke-redline", dest="mixed_stroke_redline", action="store_true", default=None,
+                     help="redlined CAD stroke contrast: red (#b81818) main pipe/dims with 1-2 contrasting black fittings (or vice versa)")
+
+    sim.add_argument("--sim-welded-supports", dest="welded_supports",
+                     choices=("none", "pipe_shoe", "welded_shoe", "trunnion"), default="none",
+                     help="place 1-2 welded pipe supports with BOM line and ground-truth FW shop weld entries (default: none)")
+
+    sim.add_argument("--sim-bolted-supports", dest="bolted_supports",
+                     choices=("none", "bolt_shoe", "ubolt", "clamp", "guide"), default="none",
+                     help="place 1-3 non-welded supports with BOM line and 0 welds (default: none)")
 
 
 def render_style_overrides(args: argparse.Namespace) -> dict:
@@ -266,6 +291,8 @@ def render_style_overrides(args: argparse.Namespace) -> dict:
             "add_distractors", "add_redlines",
             "show_iso_grid", "hide_weld_symbols", "degrade_no_weld_dots",
             "add_weld_gaps", "sw_style", "tiein_flange_style", "thin_pipe", "font_style",
+            "hand_x_welds", "add_pipe_item_boxes", "add_detail_inset",
+            "mixed_stroke_redline", "welded_supports", "bolted_supports",
             "spool_scale", "spool_offset_x", "spool_offset_y")
     out = {key: getattr(args, key) for key in keys if getattr(args, key, None) is not None}
     if getattr(args, "hide_cut_table", None):
@@ -300,6 +327,10 @@ def cuts_csv_path(pdf_path: Path) -> Path:
 
 def distractors_json_path(pdf_path: Path) -> Path:
     return pdf_path.with_name(pdf_path.stem + "_distractors.json")
+
+
+def welds_json_path(pdf_path: Path) -> Path:
+    return pdf_path.with_name(pdf_path.stem + "_welds.json")
 
 
 def write_welds_csv(result, path: Path) -> Path:

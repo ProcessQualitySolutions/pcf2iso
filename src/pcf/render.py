@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import dataclass, field
 from datetime import date as _date
 from itertools import permutations
@@ -73,20 +74,24 @@ from .model import Component, PcfDocument, Point
 from .skeys import (classify, filter_symbol, is_annotation_symbol, is_blind_flange,
                     is_instrument_valve, is_pulled_bend, is_slip_on_flange, is_weld_coupling,
                     looks_like_flange, valve_operator, valve_subtype)
-from .themes import (BOM_SIDES, FONT_STYLES, INK_COLORS, SHEET_THEMES,
-                     SW_STYLES, TIEIN_FLANGE_STYLES, WELD_MARK_STYLES, _rng_for,
-                     apply_spool_viewport, configure_pdf_font_style,
-                     draw_cad_clutter, draw_cad_redlines,
+from .themes import (BOLTED_SUPPORT_BOM_DESCS, BOLTED_SUPPORT_STYLES,
+                     BOM_SIDES, FONT_STYLES, INK_COLORS, SHEET_THEMES,
+                     SW_STYLES, TIEIN_FLANGE_STYLES, WELD_MARK_STYLES,
+                     WELDED_SUPPORT_BOM_DESCS, WELDED_SUPPORT_STYLES,
+                     _rng_for, apply_spool_viewport, configure_pdf_font_style,
+                     draw_bolted_supports, draw_cad_clutter, draw_cad_redlines,
                      draw_cyan_iso_pad_background, draw_dashed_continuations,
-                     draw_flow_arrows, draw_hard_distractors,
+                     draw_detail_inset, draw_flow_arrows,
+                     draw_hand_x_weld_symbol, draw_hard_distractors,
                      draw_insulation_envelope, draw_offset_triangles,
-                     draw_pipe_support_symbols, draw_stacked_dim_chains,
-                     draw_styled_sw_symbol, draw_styled_tiein_flange,
-                     draw_styled_weld_symbol,
+                     draw_pipe_item_boxes, draw_pipe_support_symbols,
+                     draw_stacked_dim_chains, draw_styled_sw_symbol,
+                     draw_styled_tiein_flange, draw_styled_weld_symbol,
                      draw_themed_bom_panel, draw_themed_border,
                      draw_themed_north_arrow, draw_themed_title_block,
-                     draw_tiein_flange_annotations,
-                     draw_weld_root_gap, ink_rgb, theme_layout_regions)
+                     draw_tiein_flange_annotations, draw_weld_root_gap,
+                     draw_welded_supports, ink_rgb,
+                     select_mixed_stroke_redline, theme_layout_regions)
 from .units import bore_to_nps, coord_to_inch_factor, format_feet_inches, format_nps
 from .welds import (GAP_COUPLING_MAX_INCHES, Weld, component_spools,
                     derive_welds)
@@ -218,6 +223,13 @@ class RenderOptions:
     tiein_flange_style: str = "default"  # default | thin_bar_dotless | mustang_bolted
     thin_pipe: bool = False          # thinner CAD line width (~0.25-0.32 mm) on main pipe strokes
     font_style: str = "helvetica"    # helvetica | shx_cad | hand_draft | condensed
+    # V9 realism simulation flags (opt-in only; all default off / "none")
+    hand_x_welds: bool = False
+    add_pipe_item_boxes: bool = False
+    add_detail_inset: bool = False
+    mixed_stroke_redline: bool = False
+    welded_supports: str = "none"    # none | pipe_shoe | welded_shoe | trunnion
+    bolted_supports: str = "none"    # none | bolt_shoe | ubolt | clamp | guide
 
 
 @dataclass
@@ -237,6 +249,7 @@ class WeldPosition:
     uci: str = ""        # UNIQUE-COMPONENT-IDENTIFIER of the weld record
     spool: str = ""      # spool value ("SP-1"; "SP-1 / SP-2" at a boundary)
     notes: str = ""      # "Field Weld" for inter-spool joints (hybrid mode)
+    schedule: str = ""   # pipe schedule / wall (e.g. STD, SCH 80) when known
 
 
 @dataclass
@@ -272,6 +285,12 @@ DISTRACTOR_KINDS: tuple[str, ...] = (
     "straight_pipe_mid",
     "bare_continuation",
 )
+# Additional distractor kinds emitted strictly by opt-in V9 simulation flags.
+OPT_IN_DISTRACTOR_KINDS: tuple[str, ...] = (
+    "pipe_item_box",
+    "detail_inset",
+)
+_ALL_DISTRACTOR_KINDS: frozenset[str] = frozenset(DISTRACTOR_KINDS + OPT_IN_DISTRACTOR_KINDS)
 
 
 @dataclass
@@ -317,6 +336,136 @@ class RenderResult:
     drawing_cut_labels: dict[int, str] | None = None
 
 
+_SCHEDULE_RE = re.compile(
+    r"\b(?:SCH(?:EDULE)?[\s.-]*(\d+S?|STD|XS|XXS)|(STD|XS|XXS))\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_schedule_from_text(text: str | None) -> str:
+    if not text:
+        return ""
+    m = _SCHEDULE_RE.search(text)
+    if not m:
+        return ""
+    if m.group(1):
+        val = m.group(1).upper()
+        return val if val in ("STD", "XS", "XXS") else f"SCH {val}"
+    return (m.group(2) or "").upper()
+
+
+def _extract_doc_schedule(
+    doc: PcfDocument | None,
+    options: RenderOptions | None,
+) -> str:
+    if options and options.properties:
+        for k, v in options.properties.items():
+            if k.strip().upper() in ("SCHEDULE", "SCH", "WALL", "WALL THICKNESS"):
+                val = str(v).strip()
+                if val:
+                    return val
+    if doc is not None:
+        for pipe in doc.pipelines:
+            val = pipe.get("SCHEDULE")
+            if val and val.strip():
+                return val.strip()
+        for mat_desc in doc.materials_descriptions().values():
+            sch = _extract_schedule_from_text(mat_desc)
+            if sch:
+                return sch
+    return ""
+
+
+def _extract_component_schedule(
+    comp: Component,
+    doc: PcfDocument,
+    materials: dict[str, str],
+    options: RenderOptions,
+) -> str:
+    for attr in ("SCHEDULE", "WALL-THICKNESS"):
+        raw = comp.get(attr)
+        if raw and raw.strip():
+            return raw.strip()
+    for text in (
+        comp.description,
+        materials.get(comp.item_code or ""),
+        materials.get(comp.get("MATERIAL-IDENTIFIER") or ""),
+    ):
+        sch = _extract_schedule_from_text(text)
+        if sch:
+            return sch
+    return _extract_doc_schedule(doc, options)
+
+
+def _weld_shop_or_field(label: str) -> str:
+    return "field" if str(label or "").strip().upper() in ("FW", "FFW") else "shop"
+
+
+def build_welds_payload(
+    result: RenderResult,
+    doc: PcfDocument | None = None,
+    options: RenderOptions | None = None,
+) -> dict[str, Any]:
+    """Build a JSON-serializable ground-truth welds payload in width-normalized
+    1000-unit canvas coordinates plus exact page mm coordinates.
+    """
+    norm_scale = 1000.0 / float(result.page_width_mm) if result.page_width_mm > 0 else 1.0
+    fallback_sch = _extract_doc_schedule(doc, options)
+    welds_out = []
+    for w in result.welds:
+        sch = (
+            w.schedule
+            or _extract_schedule_from_text(w.neighbors)
+            or _extract_schedule_from_text(w.description)
+            or fallback_sch
+        )
+        welds_out.append({
+            "weld_number": w.number,
+            "id": f"W{w.number:02d}",
+            "x": round(w.x_mm * norm_scale, 2),
+            "y": round(w.y_mm * norm_scale, 2),
+            "x_mm": w.x_mm,
+            "y_mm": w.y_mm,
+            "label": w.label,
+            "shop_or_field": _weld_shop_or_field(w.label),
+            "joint": w.joint or "",
+            "joint_type": w.joint or "",
+            "nps": w.nps,
+            "schedule": sch,
+            "world_x": w.world_x,
+            "world_y": w.world_y,
+            "world_z": w.world_z,
+            "pipeline": w.pipeline,
+            "description": w.description or "",
+            "neighbors": w.neighbors,
+            "uci": w.uci,
+            "spool": w.spool,
+            "notes": w.notes,
+        })
+    return {
+        "schema_version": "pcf2iso-welds-v1",
+        "coord_system": "width_normalized_1000",
+        "norm_width": 1000.0,
+        "page_width_mm": result.page_width_mm,
+        "page_height_mm": result.page_height_mm,
+        "welds": welds_out,
+    }
+
+
+def write_welds_json(
+    result: RenderResult,
+    path: str | Path,
+    *,
+    doc: PcfDocument | None = None,
+    options: RenderOptions | None = None,
+) -> Path:
+    """Serialize ``build_welds_payload(result, doc, options)`` to disk as JSON."""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(build_welds_payload(result, doc, options), indent=2), encoding="utf-8")
+    return out
+
+
 def build_distractors_payload(result: RenderResult) -> dict[str, Any]:
     """Build a JSON-serializable sidecar payload of welds, distractors, and
     tie-in flange welds in width-normalized 1000-unit canvas coordinates
@@ -332,8 +481,11 @@ def build_distractors_payload(result: RenderResult) -> dict[str, Any]:
             "x_mm": w.x_mm,
             "y_mm": w.y_mm,
             "label": w.label,
+            "shop_or_field": _weld_shop_or_field(w.label),
             "joint": w.joint or "",
+            "joint_type": w.joint or "",
             "nps": w.nps,
+            "schedule": w.schedule,
             "neighbors": w.neighbors,
         }
         for w in result.welds
@@ -1369,6 +1521,10 @@ def render_pdf(
         raise ValueError(f"tie-in flange style must be one of {TIEIN_FLANGE_STYLES}")
     if options.font_style not in FONT_STYLES:
         raise ValueError(f"font style must be one of {FONT_STYLES}")
+    if options.welded_supports not in WELDED_SUPPORT_STYLES:
+        raise ValueError(f"welded supports style must be one of {WELDED_SUPPORT_STYLES}")
+    if options.bolted_supports not in BOLTED_SUPPORT_STYLES:
+        raise ValueError(f"bolted supports style must be one of {BOLTED_SUPPORT_STYLES}")
     if options.dimension_style not in ("auto", "leader"):
         raise ValueError("dimension style must be auto or leader")
     if options.not_to_scale and not (
@@ -1464,6 +1620,16 @@ def render_pdf(
 
     # ---- optional insulation envelope (drawn under core piping) -----------
     seed_key = options.drawing_no or (doc.pipelines[0].reference if doc.pipelines else "iso")
+    mixed_main_rgb: tuple[int, int, int] | None = None
+    mixed_contrast_rgb: tuple[int, int, int] | None = None
+    mixed_contrast_ids: set[int] = set()
+    if options.mixed_stroke_redline:
+        mixed_main_rgb, mixed_contrast_rgb, mixed_contrast_ids = select_mixed_stroke_redline(
+            comps, seed_key
+        )
+        pdf.set_draw_color(*mixed_main_rgb)
+        pdf.set_fill_color(*mixed_main_rgb)
+        pdf.set_text_color(*mixed_main_rgb)
     if options.add_insulation:
         draw_insulation_envelope(canvas, projector, comps, seed_key)
 
@@ -1496,6 +1662,11 @@ def render_pdf(
     canvas.pipe_weight_scale = pipe_stroke_scale
     try:
         for idx, (comp, _ref) in enumerate(comps):
+            if mixed_main_rgb is not None and mixed_contrast_rgb is not None:
+                c_rgb = mixed_contrast_rgb if idx in mixed_contrast_ids else mixed_main_rgb
+                pdf.set_draw_color(*c_rgb)
+                pdf.set_fill_color(*c_rgb)
+                pdf.set_text_color(*c_rgb)
             try:
                 mat_desc = (
                     materials.get(comp.item_code or "")
@@ -1513,6 +1684,10 @@ def render_pdf(
                 anchor = None
             if anchor is not None:
                 anchors[idx] = anchor
+        if mixed_main_rgb is not None:
+            pdf.set_draw_color(*mixed_main_rgb)
+            pdf.set_fill_color(*mixed_main_rgb)
+            pdf.set_text_color(*mixed_main_rgb)
     finally:
         canvas.pipe_weight_scale = 1.0
 
@@ -1531,7 +1706,12 @@ def render_pdf(
                                         projector, model_tol)
     weld_positions: list[WeldPosition] = []
     weld_dots: list[Vec2] = []
-    pipe_ink = (195, 25, 25) if options.color_cad_layers else base_ink
+    if mixed_main_rgb is not None:
+        pipe_ink = mixed_main_rgb
+    elif options.color_cad_layers:
+        pipe_ink = (195, 25, 25)
+    else:
+        pipe_ink = base_ink
 
     # Identify welds belonging to flanges (for dotless tie-in flanges & flange_tieins)
     flange_comps = [c for c, _r in comps if id(c) in flange_face_pts or classify(c.type) == "FLANGE"]
@@ -1555,7 +1735,7 @@ def render_pdf(
         raw_dots.append(frame[0] if frame and options.not_to_scale else projector.page(weld.xyz))
 
     run_axes: dict[int, Vec2] = {}
-    if options.add_weld_gaps or options.sw_style != "classic":
+    if options.add_weld_gaps or options.sw_style != "classic" or options.hand_x_welds:
         for weld in welds:
             axis = _weld_run_axis(weld, comps, projector, model_tol)
             if axis is not None:
@@ -1611,14 +1791,25 @@ def render_pdf(
                     pipe_width=effective_pipe_w,
                 )
             else:
-                if not (weld.joint == "SW" and options.sw_style == "dotless"):
-                    canvas.weld_boxes.append((dot[0] - 1.2, dot[1] - 1.2, 2.4, 2.4))
-                _draw_weld_symbol(canvas, projector, weld, dot,
-                                  outlet_axes=frame[1:] if frame else None,
-                                  style=options.weld_mark_style,
-                                  sw_style=options.sw_style,
-                                  run_along=run_axes.get(weld.number),
-                                  ink=pipe_ink)
+                if options.hand_x_welds:
+                    canvas.weld_boxes.append((dot[0] - 1.5, dot[1] - 1.5, 3.0, 3.0))
+                    draw_hand_x_weld_symbol(
+                        canvas,
+                        dot,
+                        along=run_axes.get(weld.number),
+                        seed_text=f"{seed_key}:hx:{weld.number}",
+                        sheet_seed=seed_key,
+                        ink=pipe_ink,
+                    )
+                else:
+                    if not (weld.joint == "SW" and options.sw_style == "dotless"):
+                        canvas.weld_boxes.append((dot[0] - 1.2, dot[1] - 1.2, 2.4, 2.4))
+                    _draw_weld_symbol(canvas, projector, weld, dot,
+                                      outlet_axes=frame[1:] if frame else None,
+                                      style=options.weld_mark_style,
+                                      sw_style=options.sw_style,
+                                      run_along=run_axes.get(weld.number),
+                                      ink=pipe_ink)
         nps = format_nps(bore_to_nps(weld.bore, doc.units_bore)) if weld.bore else "?"
         weld_positions.append(WeldPosition(
             number=weld.number, label=weld.label, joint=weld.joint, nps=nps,
@@ -1685,7 +1876,10 @@ def render_pdf(
                 "joint")
 
     # ---- dimensions --------------------------------------------------------
-    if options.color_cad_layers:
+    if mixed_main_rgb is not None:
+        pdf.set_draw_color(*mixed_main_rgb)
+        pdf.set_text_color(*mixed_main_rgb)
+    elif options.color_cad_layers:
         pdf.set_draw_color(15, 115, 145)
         pdf.set_text_color(15, 115, 145)
     dimensions: list[Dimension] = []
@@ -1719,7 +1913,7 @@ def render_pdf(
     canvas.segments.extend(canvas.dim_extensions)
 
     # ---- callouts -----------------------------------------------------------
-    if options.color_cad_layers:
+    if options.color_cad_layers or mixed_main_rgb is not None:
         pdf.set_draw_color(0, 0, 0)
         pdf.set_fill_color(0, 0, 0)
         pdf.set_text_color(0, 0, 0)
@@ -1793,6 +1987,159 @@ def render_pdf(
             open_flange_ids,
             weld_dots,
             base_draw_region,
+            seed_key,
+        )
+
+    # ---- V9 opt-in realism flags: welded/bolted supports, pipe item boxes, detail inset
+    def _next_support_bom_item() -> str:
+        existing_items = {str(r["item"]) for r in bom_rows.values()}
+        numeric = [int(s) for s in existing_items if s.isdigit()]
+        cand = (max(numeric) + 1) if numeric else (len(bom_rows) + 1)
+        while str(cand) in existing_items:
+            cand += 1
+        return str(cand)
+
+    if options.welded_supports != "none":
+        ws_item = _next_support_bom_item()
+        ws_desc = WELDED_SUPPORT_BOM_DESCS[options.welded_supports]
+        ws_placed = draw_welded_supports(
+            canvas,
+            options.welded_supports,
+            projector,
+            comps,
+            weld_dots,
+            base_draw_region,
+            seed_key,
+            ws_item,
+            hand_x_welds=options.hand_x_welds,
+            hide_weld_marks=hide_all_weld_marks,
+            ink=pipe_ink,
+        )
+        if ws_placed:
+            host_comp0 = ws_placed[0]["comp"]
+            host_nps0 = (
+                format_nps(bore_to_nps(host_comp0.bore, doc.units_bore))
+                if host_comp0.bore else "?"
+            )
+            ws_order = max((r["order"] for r in bom_rows.values()), default=-1) + 1
+            bom_rows[("SIM_WELDED_SUPPORT", ws_item, options.welded_supports)] = {
+                "order": ws_order,
+                "item": ws_item,
+                "description": ws_desc,
+                "nps": host_nps0,
+                "class": "SUPPORT",
+                "qty": len(ws_placed),
+                "length_in": 0.0,
+                "weight": 0.0,
+                "_callout_ids": set(),
+                "_ucis": set(),
+            }
+            for sup in ws_placed:
+                hcomp = sup["comp"]
+                hnps = (
+                    format_nps(bore_to_nps(hcomp.bore, doc.units_bore))
+                    if hcomp.bore else "?"
+                )
+                hsch = _extract_component_schedule(hcomp, doc, materials, options)
+                hpipe_desc = (
+                    hcomp.description
+                    or materials.get(hcomp.item_code or "")
+                    or materials.get(hcomp.get("MATERIAL-IDENTIFIER") or "")
+                    or "PIPE"
+                )
+                next_wno = (max((w.number for w in weld_positions), default=0) + 1)
+                wx_mm, wy_mm = sup["x_mm"], sup["y_mm"]
+                wxyz = sup["world_xyz"]
+                weld_dots.append((wx_mm, wy_mm))
+                if not hide_all_weld_marks:
+                    canvas.weld_boxes.append((wx_mm - 1.2, wy_mm - 1.2, 2.4, 2.4))
+                weld_positions.append(WeldPosition(
+                    number=next_wno,
+                    label="SW",
+                    joint="FW",
+                    nps=hnps,
+                    x_mm=wx_mm,
+                    y_mm=wy_mm,
+                    world_x=round(wxyz[0], 4),
+                    world_y=round(wxyz[1], 4),
+                    world_z=round(wxyz[2], 4),
+                    pipeline=sup["pipeline"],
+                    description=ws_desc,
+                    neighbors=f"{hpipe_desc} | {ws_desc}",
+                    uci="",
+                    spool="",
+                    notes="Welded Support",
+                    schedule=hsch,
+                ))
+                welds.append(Weld(
+                    number=next_wno,
+                    label="SW",
+                    joint="FW",
+                    source="welded_support",
+                    x=round(wxyz[0], 4),
+                    y=round(wxyz[1], 4),
+                    z=round(wxyz[2], 4),
+                    bore=hcomp.bore,
+                    gap=None,
+                    pipeline=sup["pipeline"],
+                    description=ws_desc,
+                    uci=None,
+                    neighbors=[hpipe_desc, ws_desc],
+                    notes="Welded Support",
+                ))
+
+    if options.bolted_supports != "none":
+        bs_item = _next_support_bom_item()
+        bs_desc = BOLTED_SUPPORT_BOM_DESCS[options.bolted_supports]
+        bs_placed = draw_bolted_supports(
+            canvas,
+            options.bolted_supports,
+            projector,
+            comps,
+            weld_dots,
+            base_draw_region,
+            seed_key,
+            bs_item,
+            ink=(0, 0, 0),
+        )
+        if bs_placed:
+            host_comp0 = bs_placed[0]["comp"]
+            host_nps0 = (
+                format_nps(bore_to_nps(host_comp0.bore, doc.units_bore))
+                if host_comp0.bore else "?"
+            )
+            bs_order = max((r["order"] for r in bom_rows.values()), default=-1) + 1
+            bom_rows[("SIM_BOLTED_SUPPORT", bs_item, options.bolted_supports)] = {
+                "order": bs_order,
+                "item": bs_item,
+                "description": bs_desc,
+                "nps": host_nps0,
+                "class": "SUPPORT",
+                "qty": len(bs_placed),
+                "length_in": 0.0,
+                "weight": 0.0,
+                "_callout_ids": set(),
+                "_ucis": set(),
+            }
+
+    if options.add_pipe_item_boxes:
+        draw_pipe_item_boxes(
+            canvas,
+            projector,
+            comps,
+            weld_dots,
+            base_draw_region,
+            seed_key,
+            ink=(0, 0, 0),
+        )
+
+    if options.add_detail_inset:
+        projected_pipe_pts = [projector.page(p) for p in all_points]
+        draw_detail_inset(
+            canvas,
+            base_draw_region,
+            projected_pipe_pts,
+            weld_dots,
             seed_key,
         )
 
@@ -1916,7 +2263,7 @@ def render_pdf(
     distractors_out: list[DistractorPoint] = []
     seen_by_kind: dict[str, list[tuple[float, float]]] = {}
     for kind, x_mm_raw, y_mm_raw, subtype in canvas.distractors:
-        if kind not in DISTRACTOR_KINDS:
+        if kind not in _ALL_DISTRACTOR_KINDS:
             continue
         if not (0.0 <= x_mm_raw <= page_w and 0.0 <= y_mm_raw <= page_h):
             continue

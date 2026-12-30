@@ -39,6 +39,20 @@ WELD_MARK_STYLES: tuple[str, ...] = ("default", "small_dot", "tick", "square", "
 SW_STYLES: tuple[str, ...] = ("classic", "isogen_cup", "ticks", "dotless")
 TIEIN_FLANGE_STYLES: tuple[str, ...] = ("default", "thin_bar_dotless", "mustang_bolted", "mustang_cone")
 FONT_STYLES: tuple[str, ...] = ("helvetica", "shx_cad", "hand_draft", "condensed")
+WELDED_SUPPORT_STYLES: tuple[str, ...] = ("none", "pipe_shoe", "welded_shoe", "trunnion")
+BOLTED_SUPPORT_STYLES: tuple[str, ...] = ("none", "bolt_shoe", "ubolt", "clamp", "guide")
+WELDED_SUPPORT_BOM_DESCS: dict[str, str] = {
+    "pipe_shoe": "PIPE SHOE, CS",
+    "welded_shoe": "WELDED PIPE SHOE, CS",
+    "trunnion": "TRUNNION SUPPORT, SCH 80 PIPE",
+}
+BOLTED_SUPPORT_BOM_DESCS: dict[str, str] = {
+    "bolt_shoe": "BOLT-ON PIPE SHOE, HDG",
+    "ubolt": "U-BOLT GUIDE, CS",
+    "clamp": "PIPE CLAMP, 2-BOLT",
+    "guide": "SLIDING GUIDE SUPPORT",
+}
+MIXED_REDLINE_RGB: tuple[int, int, int] = (184, 24, 24)  # #b81818
 PIPE_SUPPORT_STYLES: tuple[str, ...] = (
     "twin_bar", "t_shoe", "ubolt_guide", "trunnion", "clevis_hanger",
 )
@@ -3524,3 +3538,899 @@ def draw_cad_redlines(
     pdf.set_draw_color(0, 0, 0)
     pdf.set_text_color(0, 0, 0)
     pdf.set_fill_color(0, 0, 0)
+
+
+# ---------------------------------------------------------------------------
+# V9 Opt-In Realism Simulation Layers (WeldPoint-9B v3 training)
+# ---------------------------------------------------------------------------
+
+
+def draw_hand_x_weld_symbol(
+    canvas: Any,
+    dot: tuple[float, float],
+    along: tuple[float, float] | None = None,
+    *,
+    seed_text: str = "",
+    sheet_seed: str = "",
+    ink: tuple[int, int, int] = (0, 0, 0),
+) -> None:
+    """Draw a literal hand-drawn ``X`` crossing the pipe centerline at ``dot``.
+
+    Two slightly jittered crossed strokes in pencil/ink tone, seeded
+    deterministically per drawing & weld, matching real field pencil sketches
+    on isometric graph paper (e.g. ``ABVVIE_p23``). Drawn with ``record=False``
+    so dimension placement is untouched.
+    """
+    pdf = canvas.pdf
+    sheet_rng = _rng_for(f"{sheet_seed or seed_text}:hand_x_pen")
+    rng = _rng_for(f"{seed_text}:hand_x_stroke")
+
+    if ink == (0, 0, 0):
+        # Graphite pencil / field-sketch ink tone (consistent across the sheet)
+        stroke_rgb = sheet_rng.choice([
+            (40, 44, 50),
+            (52, 55, 62),
+            (32, 36, 48),
+            (46, 44, 42),
+        ])
+    else:
+        stroke_rgb = ink
+
+    # Base angle: aligned at ~45 deg to the pipe centerline when known
+    if along is not None and math.hypot(along[0], along[1]) > 1e-6:
+        base_ang = math.atan2(along[1], along[0]) + math.pi * 0.25
+    else:
+        base_ang = math.pi * 0.25
+
+    cx, cy = dot
+    with pdf.local_context():
+        pdf.set_draw_color(*stroke_rgb)
+        for stroke_idx in range(2):
+            ang = base_ang + stroke_idx * (math.pi * 0.5) + math.radians(rng.uniform(-11.0, 11.0))
+            dx, dy = math.cos(ang), math.sin(ang)
+            px, py = -dy, dx
+            arm_a = rng.uniform(1.45, 2.05)
+            arm_b = rng.uniform(1.45, 2.05)
+            # Slight hand-drawn bow/jitter at the midpoint and ends
+            mid_j = rng.uniform(-0.15, 0.15)
+            end_ja = rng.uniform(-0.12, 0.12)
+            end_jb = rng.uniform(-0.12, 0.12)
+            p_start = (cx - dx * arm_a + px * end_ja, cy - dy * arm_a + py * end_ja)
+            p_mid = (cx + px * mid_j, cy + py * mid_j)
+            p_end = (cx + dx * arm_b + px * end_jb, cy + dy * arm_b + py * end_jb)
+            w = rng.uniform(0.34, 0.48) * canvas.line_weight_scale
+            pdf.set_line_width(w)
+            pdf.line(p_start[0], p_start[1], p_mid[0], p_mid[1])
+            pdf.line(p_mid[0], p_mid[1], p_end[0], p_end[1])
+
+
+def select_mixed_stroke_redline(
+    comps: list[tuple[Any, str]],
+    seed_text: str,
+) -> tuple[tuple[int, int, int], tuple[int, int, int], set[int]]:
+    """Choose redline stroke polarity and 1-2 contrasting fitting indices.
+
+    Main pipes & dimensions use ``main_rgb`` while 1-2 fittings (preferring
+    unfilled hollow reducers and elbows) use ``contrast_rgb``:
+      - ~65%: red main pipe/dims (#b81818) + black contrasting fittings
+      - ~35%: black main pipe/dims + red (#b81818) contrasting fittings
+
+    Reducers are NEVER filled (rendered strictly hollow by ``_draw_reducer``).
+    """
+    rng = _rng_for(f"{seed_text}:mixed_stroke_redline")
+    if rng.random() < 0.65:
+        main_rgb = MIXED_REDLINE_RGB
+        contrast_rgb = (0, 0, 0)
+    else:
+        main_rgb = (0, 0, 0)
+        contrast_rgb = MIXED_REDLINE_RGB
+
+    priority_primary: list[int] = []
+    priority_secondary: list[int] = []
+    for idx, (comp, _ref) in enumerate(comps):
+        ctype = str(getattr(comp, "type", "")).upper()
+        if ctype.startswith("REDUCER") or "ELBOW" in ctype or ctype == "BEND":
+            priority_primary.append(idx)
+        elif any(tok in ctype for tok in ("TEE", "VALVE", "FLANGE", "OLET", "CAP")):
+            priority_secondary.append(idx)
+
+    rng.shuffle(priority_primary)
+    rng.shuffle(priority_secondary)
+    ordered = priority_primary + priority_secondary
+    if not ordered:
+        return main_rgb, contrast_rgb, set()
+
+    target_k = 1 if len(ordered) == 1 else rng.choice([1, 2])
+    chosen = set(ordered[:target_k])
+    return main_rgb, contrast_rgb, chosen
+
+
+def draw_pipe_item_boxes(
+    canvas: Any,
+    proj: Any,
+    comps: list[tuple[Any, str]],
+    weld_dots: list[tuple[float, float]],
+    draw_region: tuple[float, float, float, float],
+    seed_text: str,
+    *,
+    ink: tuple[int, int, int] = (0, 0, 0),
+) -> list[tuple[float, float]]:
+    """Place 2-4 small square pipe item-number callout boxes (``[1]``, ``[2]``, ``[3]``)
+    directly ON or right against straight pipe runs (mid-span, away from real welds)
+    with short leader ticks.
+
+    Records each box center as ``pipe_item_box`` in distractors. Emits ZERO welds.
+    """
+    pdf = canvas.pdf
+    rng = _rng_for(f"{seed_text}:pipe_item_boxes")
+    rx, ry, rw, rh = draw_region
+    pad = 5.0
+
+    # Gather mid-span straight-pipe candidates: (anchor, along, perp, seg_len)
+    cands: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float], float]] = []
+    for min_seg, min_wdist in ((16.0, 8.0), (10.0, 5.5)):
+        cands.clear()
+        for comp, _ref in comps:
+            if str(getattr(comp, "type", "")).upper() != "PIPE":
+                continue
+            eps = list(getattr(comp, "end_points", ()) or ())
+            if len(eps) < 2:
+                continue
+            p0 = proj.page(eps[0].xyz)
+            p1 = proj.page(eps[-1].xyz)
+            seg_len = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+            if seg_len < min_seg:
+                continue
+            ux, uy = (p1[0] - p0[0]) / seg_len, (p1[1] - p0[1]) / seg_len
+            px, py = -uy, ux
+            fracs = (0.50, 0.36, 0.64, 0.27, 0.73)
+            for frac in fracs:
+                if min(frac, 1.0 - frac) * seg_len < 3.5:
+                    continue
+                mx = p0[0] + (p1[0] - p0[0]) * frac
+                my = p0[1] + (p1[1] - p0[1]) * frac
+                if not (rx + pad <= mx <= rx + rw - pad and ry + pad <= my <= ry + rh - pad):
+                    continue
+                if _far_from_welds((mx, my), weld_dots, min_d=min_wdist):
+                    cands.append(((mx, my), (ux, uy), (px, py), seg_len))
+        if len(cands) >= 2:
+            break
+
+    if not cands:
+        return []
+
+    rng.shuffle(cands)
+    target_n = rng.randint(2, 4)
+    chosen: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float], float]] = []
+    for min_sep in (12.0, 7.5):
+        for cand in cands:
+            if len(chosen) >= target_n:
+                break
+            if all(math.hypot(cand[0][0] - c[0][0], cand[0][1] - c[0][1]) >= min_sep for c in chosen):
+                chosen.append(cand)
+        if len(chosen) >= 2:
+            break
+
+    if not chosen:
+        return []
+
+    existing_labels = list(getattr(canvas, "label_boxes", ()))
+    placed_centers: list[tuple[float, float]] = []
+
+    def _hits_existing(bx: float, by: float, bw: float, bh: float) -> bool:
+        for ox, oy, ow, oh in existing_labels:
+            if not (bx + bw + 0.6 < ox or ox + ow + 0.6 < bx or by + bh + 0.6 < oy or oy + oh + 0.6 < by):
+                return True
+        return False
+
+    with pdf.local_context():
+        pdf.set_draw_color(*ink)
+        pdf.set_text_color(*ink)
+        item_nums = list(range(1, len(chosen) + 1))
+        for num, ((mx, my), (ux, uy), (px, py), _slen) in zip(item_nums, chosen):
+            lbl = str(num)
+            pdf.set_font("Helvetica", size=5.2)
+            tw = pdf.get_string_width(lbl)
+            side = max(3.8, tw + 2.0)
+
+            # Place either hugging right against the pipe with a short tick, or directly on pipe
+            side_sgn = 1.0 if rng.random() < 0.5 else -1.0
+            offsets = [
+                (px * side_sgn * (side * 0.5 + 2.2), py * side_sgn * (side * 0.5 + 2.2)),
+                (-px * side_sgn * (side * 0.5 + 2.2), -py * side_sgn * (side * 0.5 + 2.2)),
+                (px * side_sgn * (side * 0.5 + 3.6), py * side_sgn * (side * 0.5 + 3.6)),
+                (0.0, 0.0),  # directly centered on the pipe centerline
+            ]
+            chosen_center: tuple[float, float] | None = None
+            for ox, oy in offsets:
+                cx = max(rx + side * 0.6, min(rx + rw - side * 0.6, mx + ox))
+                cy = max(ry + side * 0.6, min(ry + rh - side * 0.6, my + oy))
+                bx, by = cx - side * 0.5, cy - side * 0.5
+                if _far_from_welds((cx, cy), weld_dots, min_d=5.2) and not _hits_existing(bx, by, side, side):
+                    chosen_center = (cx, cy)
+                    break
+            if chosen_center is None:
+                cx = max(rx + side * 0.6, min(rx + rw - side * 0.6, mx + px * side_sgn * (side * 0.5 + 2.2)))
+                cy = max(ry + side * 0.6, min(ry + rh - side * 0.6, my + py * side_sgn * (side * 0.5 + 2.2)))
+                chosen_center = (cx, cy)
+
+            cx, cy = chosen_center
+            bx, by = cx - side * 0.5, cy - side * 0.5
+
+            # Short leader tick from pipe centerline to box edge
+            dist_to_pipe = math.hypot(cx - mx, cy - my)
+            if dist_to_pipe > 0.4:
+                pdf.set_line_width(0.22)
+                pdf.line(mx, my, cx, cy)
+            else:
+                # Tiny perpendicular tick when centered directly ON the pipe
+                pdf.set_line_width(0.22)
+                pdf.line(mx - px * (side * 0.5 + 1.1), my - py * (side * 0.5 + 1.1),
+                         mx + px * (side * 0.5 + 1.1), my + py * (side * 0.5 + 1.1))
+
+            pdf.set_fill_color(255, 255, 255)
+            pdf.set_line_width(0.30)
+            pdf.rect(bx, by, side, side, style="DF")
+            pdf.set_font("Helvetica", style="B", size=5.2)
+            pdf.text(cx - tw * 0.5, cy + 1.1, lbl)
+
+            existing_labels.append((bx, by, side, side))
+            if hasattr(canvas, "label_boxes"):
+                canvas.label_boxes.append((bx, by, side, side))
+            if hasattr(canvas, "record_distractor"):
+                canvas.record_distractor("pipe_item_box", (cx, cy), f"item_{lbl}")
+            placed_centers.append((cx, cy))
+
+    return placed_centers
+
+
+def draw_detail_inset(
+    canvas: Any,
+    draw_region: tuple[float, float, float, float],
+    pipe_points: list[tuple[float, float]],
+    weld_dots: list[tuple[float, float]],
+    seed_text: str,
+) -> tuple[float, float] | None:
+    """Draw a miniature orthographic structural support detail box in a clear
+    corner/margin of ``draw_region`` (avoiding pipe bbox, BOM, and title block).
+
+    Explicitly emits ZERO welds and records its center in distractors as
+    ``detail_inset``.
+    """
+    pdf = canvas.pdf
+    rng = _rng_for(f"{seed_text}:detail_inset")
+    rx, ry, rw, rh = draw_region
+    if rw < 50.0 or rh < 36.0:
+        return None
+
+    # Compute pipe bounding box + existing reserved boxes (north arrow, NTS stamp, labels)
+    if pipe_points:
+        px_min = min(p[0] for p in pipe_points)
+        py_min = min(p[1] for p in pipe_points)
+        px_max = max(p[0] for p in pipe_points)
+        py_max = max(p[1] for p in pipe_points)
+        pipe_bbox: tuple[float, float, float, float] | None = (
+            px_min - 3.0, py_min - 3.0, (px_max - px_min) + 6.0, (py_max - py_min) + 6.0
+        )
+    else:
+        pipe_bbox = None
+
+    reserved_boxes: list[tuple[float, float, float, float]] = [
+        (rx, ry, 24.0, 22.0),               # top-left north arrow
+        (rx, ry + rh - 12.0, 36.0, 12.0),   # bottom-left NOT TO SCALE stamp
+    ]
+    reserved_boxes.extend(getattr(canvas, "label_boxes", ()))
+    pipe_segments = list(getattr(canvas, "segments", ()))
+
+    def _overlap_area(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+        ix = max(0.0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0]))
+        iy = max(0.0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
+        return ix * iy
+
+    def _seg_hits_rect(r: tuple[float, float, float, float]) -> int:
+        x0, y0, w0, h0 = r
+        x1, y1 = x0 + w0, y0 + h0
+        hits = 0
+        for (ax, ay), (bx, by) in pipe_segments:
+            if max(ax, bx) < x0 or min(ax, bx) > x1 or max(ay, by) < y0 or min(ay, by) > y1:
+                continue
+            for k in range(5):
+                t = k * 0.25
+                sx = ax + (bx - ax) * t
+                sy = ay + (by - ay) * t
+                if x0 <= sx <= x1 and y0 <= sy <= y1:
+                    hits += 1
+                    break
+        return hits
+
+    best_choice: tuple[float, float, float, float, float] | None = None
+    for bw, bh in ((54.0, 35.0), (45.0, 30.0)):
+        if bw > rw - 6.0 or bh > rh - 6.0:
+            continue
+        margin = 3.0
+        candidates = [
+            (rx + rw - bw - margin, ry + rh - bh - margin),              # bottom-right
+            (rx + rw - bw - margin, ry + margin),                        # top-right
+            (rx + 38.0, ry + rh - bh - margin),                          # bottom-left (right of NTS)
+            (rx + margin, ry + 24.0),                                    # upper-left (below north arrow)
+            (rx + rw - bw - margin, ry + (rh - bh) * 0.5),               # mid-right
+            (rx + (rw - bw) * 0.5, ry + margin),                         # top-center
+            (rx + (rw - bw) * 0.5, ry + rh - bh - margin),               # bottom-center
+            (rx + margin, ry + (rh - bh) * 0.5),                         # mid-left
+        ]
+        for ex, ey in candidates:
+            if ex < rx + 2.0 or ey < ry + 2.0 or ex + bw > rx + rw - 2.0 or ey + bh > ry + rh - 2.0:
+                continue
+            rect = (ex, ey, bw, bh)
+            cx, cy = ex + bw * 0.5, ey + bh * 0.5
+            min_wdist = min((math.hypot(cx - wx, cy - wy) for wx, wy in weld_dots), default=999.0)
+            corner_min_wdist = min(
+                (
+                    min((math.hypot(px - wx, py - wy) for wx, wy in weld_dots), default=999.0)
+                    for px, py in (
+                        (ex + 3.0, ey + 3.0), (ex + bw - 3.0, ey + 3.0),
+                        (ex + 3.0, ey + bh - 3.0), (ex + bw - 3.0, ey + bh - 3.0),
+                    )
+                ),
+                default=999.0,
+            )
+            seg_hits = _seg_hits_rect(rect)
+            lbl_ov = sum(_overlap_area(rect, rb) for rb in reserved_boxes)
+            bbox_ov = _overlap_area(rect, pipe_bbox) if pipe_bbox is not None else 0.0
+
+            # Lower penalty is better; strongly prefer zero weld/segment/bbox collision
+            penalty = (
+                seg_hits * 250.0
+                + lbl_ov * 4.0
+                + bbox_ov * 0.6
+                + (500.0 if min_wdist < 10.0 else 0.0)
+                + (200.0 if corner_min_wdist < 8.0 else 0.0)
+                - min(min_wdist, 40.0) * 0.5
+            )
+            if best_choice is None or penalty < best_choice[0]:
+                best_choice = (penalty, ex, ey, bw, bh)
+        if best_choice is not None and best_choice[0] < 5.0:
+            break
+
+    if best_choice is None:
+        return None
+
+    _, ex, ey, bw, bh = best_choice
+    cx, cy = ex + bw * 0.5, ey + bh * 0.5
+    variant = rng.choice(["angle_supports", "pipe_shoe", "guide_clamp"])
+
+    with pdf.local_context():
+        pdf.set_draw_color(0, 0, 0)
+        pdf.set_text_color(0, 0, 0)
+        pdf.set_fill_color(255, 255, 255)
+        pdf.set_line_width(0.34)
+        pdf.rect(ex, ey, bw, bh, style="DF")
+
+        if variant == "angle_supports":
+            title = "DETAIL 1 - ANGLE SUPPORTS (TYP 4 PL)"
+        elif variant == "pipe_shoe":
+            title = "DETAIL A - PIPE SHOE"
+        else:
+            title = "DETAIL B - GUIDE CLAMP (TYP)"
+
+        pdf.set_font("Helvetica", style="B", size=4.6)
+        pdf.text(ex + 2.2, ey + 4.0, _fit(pdf, title, bw - 4.4))
+        pdf.set_line_width(0.20)
+        pdf.line(ex + 2.2, ey + 4.8, ex + bw - 2.2, ey + 4.8)
+
+        # Common structural I-beam cross-section along lower portion of inset
+        beam_y = ey + bh - 10.5
+        beam_x0 = ex + 7.5
+        beam_x1 = ex + bw - 7.5
+        beam_mid = (beam_x0 + beam_x1) * 0.5
+        pdf.set_line_width(0.32)
+        # Top & bottom I-beam flanges + web centerlines
+        pdf.rect(beam_x0, beam_y, beam_x1 - beam_x0, 1.4)
+        pdf.rect(beam_x0, beam_y + 4.2, beam_x1 - beam_x0, 1.4)
+        pdf.line(beam_mid - 0.7, beam_y + 1.4, beam_mid - 0.7, beam_y + 4.2)
+        pdf.line(beam_mid + 0.7, beam_y + 1.4, beam_mid + 0.7, beam_y + 4.2)
+
+        pipe_r = min(4.2, bh * 0.13)
+        pipe_cy = beam_y - pipe_r - 3.6
+        pdf.set_line_width(0.36)
+        pdf.ellipse(beam_mid - pipe_r, pipe_cy - pipe_r, 2.0 * pipe_r, 2.0 * pipe_r)
+        # Faint centerlines through orthographic pipe section
+        pdf.set_line_width(0.14)
+        pdf.line(beam_mid - pipe_r - 2.2, pipe_cy, beam_mid + pipe_r + 2.2, pipe_cy)
+        pdf.line(beam_mid, pipe_cy - pipe_r - 1.8, beam_mid, beam_y + 6.5)
+
+        if variant == "angle_supports":
+            # Dual L-angle brackets flanking the pipe resting on the I-beam
+            pdf.set_line_width(0.32)
+            for sgn in (-1.0, 1.0):
+                ax_in = beam_mid + sgn * (pipe_r + 0.6)
+                ax_out = beam_mid + sgn * (pipe_r + 5.8)
+                # Vertical leg + horizontal bolted flange
+                pdf.line(ax_in, beam_y, ax_in, pipe_cy - 1.2)
+                pdf.line(ax_in, beam_y - 1.1, ax_out, beam_y - 1.1)
+                pdf.line(ax_out, beam_y - 1.1, ax_out, beam_y)
+                # Bolt circle & vertical bolt centerline
+                bx_bolt = beam_mid + sgn * (pipe_r + 3.4)
+                pdf.set_line_width(0.22)
+                pdf.ellipse(bx_bolt - 0.85, beam_y - 2.15, 1.7, 1.7)
+                pdf.line(bx_bolt, beam_y - 2.8, bx_bolt, beam_y + 2.2)
+                pdf.set_line_width(0.32)
+            dim_h_txt = '1\'-2"'
+            dim_v_txt = '6"'
+        elif variant == "pipe_shoe":
+            # Orthographic T-shoe web + baseplate with 2 bolt circles
+            pdf.set_line_width(0.34)
+            pdf.line(beam_mid - 1.1, pipe_cy + pipe_r, beam_mid - 1.1, beam_y - 1.2)
+            pdf.line(beam_mid + 1.1, pipe_cy + pipe_r, beam_mid + 1.1, beam_y - 1.2)
+            pdf.rect(beam_mid - 6.8, beam_y - 1.2, 13.6, 1.2)
+            # Two bolt circles on shoe baseplate
+            pdf.set_line_width(0.22)
+            for sgn in (-1.0, 1.0):
+                bx_bolt = beam_mid + sgn * 4.6
+                pdf.ellipse(bx_bolt - 0.85, beam_y - 2.2, 1.7, 1.7)
+                pdf.line(bx_bolt, beam_y - 2.8, bx_bolt, beam_y + 2.2)
+            dim_h_txt = '10"'
+            dim_v_txt = '4"'
+        else:
+            # Orthographic guide clamp + bolted hold-down lugs
+            pdf.set_line_width(0.32)
+            pdf.rect(beam_mid - pipe_r - 1.8, pipe_cy - 1.0, 2.0 * (pipe_r + 1.8), 2.0)
+            for sgn in (-1.0, 1.0):
+                bx_bolt = beam_mid + sgn * (pipe_r + 3.2)
+                pdf.line(beam_mid + sgn * (pipe_r + 1.8), beam_y, bx_bolt + sgn * 2.0, beam_y)
+                pdf.set_line_width(0.22)
+                pdf.ellipse(bx_bolt - 0.85, beam_y - 2.0, 1.7, 1.7)
+                pdf.line(bx_bolt, beam_y - 2.6, bx_bolt, beam_y + 2.1)
+                pdf.set_line_width(0.32)
+            dim_h_txt = '8"'
+            dim_v_txt = '1/8" GAP'
+
+        # Simple orthographic dimension lines with diagonal ticks
+        pdf.set_line_width(0.18)
+        # Vertical dimension along left side
+        vx_dim = ex + 4.8
+        pdf.line(vx_dim, pipe_cy, vx_dim, beam_y)
+        pdf.line(vx_dim - 0.9, pipe_cy + 0.9, vx_dim + 0.9, pipe_cy - 0.9)
+        pdf.line(vx_dim - 0.9, beam_y + 0.9, vx_dim + 0.9, beam_y - 0.9)
+        pdf.set_font("Helvetica", size=3.8)
+        pdf.text(ex + 1.4, (pipe_cy + beam_y) * 0.5 + 1.0, dim_v_txt)
+
+        # Horizontal dimension along bottom
+        hy_dim = ey + bh - 2.4
+        pdf.line(beam_x0 + 2.0, hy_dim, beam_x1 - 2.0, hy_dim)
+        pdf.line(beam_x0 + 1.2, hy_dim + 0.8, beam_x0 + 2.8, hy_dim - 0.8)
+        pdf.line(beam_x1 - 2.8, hy_dim + 0.8, beam_x1 - 1.2, hy_dim - 0.8)
+        tw_d = pdf.get_string_width(dim_h_txt)
+        pdf.text(beam_mid - tw_d * 0.5, hy_dim - 0.7, dim_h_txt)
+
+    if hasattr(canvas, "label_boxes"):
+        canvas.label_boxes.append((ex, ey, bw, bh))
+    if hasattr(canvas, "record_distractor"):
+        canvas.record_distractor("detail_inset", (cx, cy), variant)
+    return (cx, cy)
+
+
+def _find_straight_pipe_support_spots(
+    proj: Any,
+    comps: list[tuple[Any, str]],
+    weld_dots: list[tuple[float, float]],
+    draw_region: tuple[float, float, float, float],
+    *,
+    target_n: int,
+    rng: random.Random,
+    avoid_pts: list[tuple[float, float]] | None = None,
+) -> list[dict[str, Any]]:
+    """Find ``1..target_n`` well-separated attachment spots on straight PIPE runs,
+    strictly away from existing welds and pipe ends.
+    """
+    rx, ry, rw, rh = draw_region
+    pad = 7.0
+    extra_avoid = list(avoid_pts or ())
+
+    best_cands: list[dict[str, Any]] = []
+    for min_seg, min_end_mm, min_wdist in ((16.0, 4.5, 8.5), (10.0, 3.0, 5.5), (6.0, 2.0, 3.5)):
+        best_cands.clear()
+        for idx, (comp, ref) in enumerate(comps):
+            if str(getattr(comp, "type", "")).upper() != "PIPE":
+                continue
+            eps = list(getattr(comp, "end_points", ()) or ())
+            if len(eps) < 2:
+                continue
+            e0, e1 = eps[0].xyz, eps[-1].xyz
+            p0, p1 = proj.page(e0), proj.page(e1)
+            seg_len = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+            if seg_len < min_seg:
+                continue
+            ux, uy = (p1[0] - p0[0]) / seg_len, (p1[1] - p0[1]) / seg_len
+            is_riser = abs(uy) > 0.78
+            for frac in (0.50, 0.36, 0.64, 0.28, 0.72):
+                if min(frac, 1.0 - frac) * seg_len < min_end_mm:
+                    continue
+                mx = p0[0] + (p1[0] - p0[0]) * frac
+                my = p0[1] + (p1[1] - p0[1]) * frac
+                if not (rx + pad <= mx <= rx + rw - pad and ry + pad <= my <= ry + rh - pad):
+                    continue
+                if not _far_from_welds((mx, my), weld_dots, min_d=min_wdist):
+                    continue
+                if any(math.hypot(mx - ax, my - ay) < min_wdist for ax, ay in extra_avoid):
+                    continue
+                wxyz = (
+                    e0[0] + (e1[0] - e0[0]) * frac,
+                    e0[1] + (e1[1] - e0[1]) * frac,
+                    e0[2] + (e1[2] - e0[2]) * frac,
+                )
+                best_cands.append({
+                    "comp_idx": idx,
+                    "comp": comp,
+                    "pipeline": ref,
+                    "x_mm": mx,
+                    "y_mm": my,
+                    "world_xyz": wxyz,
+                    "along": (ux, uy),
+                    "perp": (-uy, ux),
+                    "is_riser": is_riser,
+                })
+        if best_cands:
+            break
+
+    if not best_cands:
+        return []
+
+    rng.shuffle(best_cands)
+    chosen: list[dict[str, Any]] = []
+    for min_sep in (14.0, 9.0, 5.0):
+        for cand in best_cands:
+            if len(chosen) >= target_n:
+                break
+            if all(
+                math.hypot(cand["x_mm"] - c["x_mm"], cand["y_mm"] - c["y_mm"]) >= min_sep
+                for c in chosen
+            ):
+                chosen.append(cand)
+        if chosen:
+            break
+    return chosen
+
+
+def _draw_support_item_bubble(
+    canvas: Any,
+    anchor: tuple[float, float],
+    item_label: str,
+    tag_text: str | None,
+    draw_region: tuple[float, float, float, float],
+    weld_dots: list[tuple[float, float]],
+    rng: random.Random,
+    *,
+    ink: tuple[int, int, int] = (0, 0, 0),
+) -> None:
+    """Draw a small item-number bubble + optional support tag with short leader."""
+    pdf = canvas.pdf
+    rx, ry, rw, rh = draw_region
+    existing = list(getattr(canvas, "label_boxes", ()))
+
+    pdf.set_font("Helvetica", style="B", size=4.8)
+    tw_item = pdf.get_string_width(item_label)
+    bub_r = max(2.2, tw_item * 0.5 + 1.1)
+    tag_w = (pdf.get_string_width(tag_text) + 2.4) if tag_text else 0.0
+    total_w = bub_r * 2.0 + (tag_w + 1.2 if tag_text else 0.0)
+    total_h = max(bub_r * 2.0, 4.0)
+
+    offsets = [
+        (11.0, 8.0), (-11.0, 8.0), (11.0, -8.0), (-11.0, -8.0),
+        (15.0, 0.0), (-15.0, 0.0), (0.0, 12.0), (0.0, -12.0),
+    ]
+    rng.shuffle(offsets)
+    chosen_xy: tuple[float, float] | None = None
+    for dx, dy in offsets:
+        bx = max(rx + 2.5, min(rx + rw - total_w - 2.5, anchor[0] + dx - total_w * 0.5))
+        by = max(ry + 2.5, min(ry + rh - total_h - 2.5, anchor[1] + dy - total_h * 0.5))
+        cx, cy = bx + total_w * 0.5, by + total_h * 0.5
+        hits = any(
+            not (bx + total_w + 0.8 < ox or ox + ow + 0.8 < bx or by + total_h + 0.8 < oy or oy + oh + 0.8 < by)
+            for ox, oy, ow, oh in existing
+        )
+        if not hits and _far_from_welds((cx, cy), weld_dots, min_d=6.5):
+            chosen_xy = (bx, by)
+            break
+    if chosen_xy is None:
+        bx = max(rx + 2.5, min(rx + rw - total_w - 2.5, anchor[0] + 10.0 - total_w * 0.5))
+        by = max(ry + 2.5, min(ry + rh - total_h - 2.5, anchor[1] + 8.0 - total_h * 0.5))
+        chosen_xy = (bx, by)
+
+    bx, by = chosen_xy
+    bub_cx = bx + bub_r
+    bub_cy = by + total_h * 0.5
+
+    with pdf.local_context():
+        pdf.set_draw_color(*ink)
+        pdf.set_text_color(*ink)
+        pdf.set_line_width(0.20)
+        pdf.line(anchor[0], anchor[1], bub_cx, bub_cy)
+        pdf.set_fill_color(255, 255, 255)
+        pdf.set_line_width(0.28)
+        pdf.ellipse(bub_cx - bub_r, bub_cy - bub_r, bub_r * 2.0, bub_r * 2.0, style="DF")
+        pdf.set_font("Helvetica", style="B", size=4.8)
+        pdf.text(bub_cx - tw_item * 0.5, bub_cy + 1.0, item_label)
+        if tag_text:
+            tx = bub_cx + bub_r + 1.2
+            ty = by + (total_h - 3.6) * 0.5
+            pdf.set_line_width(0.22)
+            pdf.rect(tx, ty, tag_w, 3.6, style="DF")
+            pdf.set_font("Helvetica", size=4.4)
+            pdf.text(tx + 1.1, ty + 2.5, tag_text)
+
+    if hasattr(canvas, "label_boxes"):
+        canvas.label_boxes.append((bx, by, total_w, total_h))
+
+
+def draw_welded_supports(
+    canvas: Any,
+    style: str,
+    proj: Any,
+    comps: list[tuple[Any, str]],
+    weld_dots: list[tuple[float, float]],
+    draw_region: tuple[float, float, float, float],
+    seed_text: str,
+    item_label: str,
+    *,
+    hand_x_welds: bool = False,
+    hide_weld_marks: bool = False,
+    ink: tuple[int, int, int] = (0, 0, 0),
+) -> list[dict[str, Any]]:
+    """Place 1-2 welded pipe supports (``pipe_shoe`` | ``welded_shoe`` | ``trunnion``)
+    on straight pipe runs.
+
+    Renders the welded shoe or trunnion symbol attached directly to the pipe at
+    ``(mx, my)`` with a fillet-weld mark and an item bubble. Returns metadata for
+    each placed support so ``render_pdf`` emits ground-truth ``FW`` shop welds
+    and adds the matching BOM row.
+    """
+    if style == "none" or style not in WELDED_SUPPORT_STYLES:
+        return []
+
+    pdf = canvas.pdf
+    rng = _rng_for(f"{seed_text}:welded_supports:{style}")
+    target_n = rng.choice([1, 2])
+    spots = _find_straight_pipe_support_spots(
+        proj, comps, weld_dots, draw_region, target_n=target_n, rng=rng
+    )
+    if not spots:
+        return []
+
+    rx, ry, rw, rh = draw_region
+    placed: list[dict[str, Any]] = []
+    all_welds = list(weld_dots)
+
+    with pdf.local_context():
+        pdf.set_draw_color(*ink)
+        pdf.set_fill_color(*ink)
+        pdf.set_text_color(*ink)
+
+        for idx_s, spot in enumerate(spots, start=1):
+            mx, my = spot["x_mm"], spot["y_mm"]
+            ux, uy = spot["along"]
+            is_riser = spot["is_riser"]
+            all_welds.append((mx, my))
+
+            if style in ("pipe_shoe", "welded_shoe"):
+                if is_riser:
+                    side = 1.0 if mx < rx + rw * 0.6 else -1.0
+                    pdf.set_line_width(0.36)
+                    pdf.line(mx, my - 1.8, mx + side * 3.8, my - 2.4)
+                    pdf.line(mx, my + 1.8, mx + side * 3.8, my + 2.4)
+                    pdf.set_line_width(0.46)
+                    pdf.line(mx + side * 3.8, my - 3.2, mx + side * 3.8, my + 3.2)
+                    if style == "welded_shoe":
+                        pdf.set_line_width(0.24)
+                        pdf.line(mx, my, mx + side * 3.8, my)
+                    bubble_anchor = (mx + side * 3.8, my)
+                else:
+                    # Underside welded pipe shoe: stem/gussets down to baseplate
+                    shoe_h = 4.2
+                    base_y = min(ry + rh - 5.0, my + shoe_h)
+                    pdf.set_line_width(0.36)
+                    pdf.line(mx - ux * 1.5, my - uy * 1.5, mx - 2.1, base_y)
+                    pdf.line(mx + ux * 1.5, my + uy * 1.5, mx + 2.1, base_y)
+                    pdf.line(mx, my, mx, base_y)
+                    pdf.set_line_width(0.48)
+                    pdf.line(mx - 3.2, base_y, mx + 3.2, base_y)
+                    if style == "welded_shoe":
+                        # Extra fillet-weld gusset ticks & baseplate hatch
+                        pdf.set_line_width(0.22)
+                        for hx in (-2.4, -0.8, 0.8, 2.4):
+                            pdf.line(mx + hx, base_y, mx + hx - 0.9, base_y + 1.3)
+                    bubble_anchor = (mx, base_y)
+                tag_lbl = f"PS-W{idx_s}" if style == "welded_shoe" else f"PS-{idx_s}"
+            else:  # trunnion
+                if is_riser:
+                    sdx = 1.0 if mx < rx + rw * 0.58 else -1.0
+                    sdy = 0.0
+                else:
+                    sdx = 0.0
+                    sdy = 1.0 if my < ry + rh - 18.0 else -1.0
+                spx, spy = -sdy, sdx
+                leg_len = rng.uniform(8.2, 11.0)
+                end_x = max(rx + 5.0, min(rx + rw - 5.0, mx + sdx * leg_len))
+                end_y = max(ry + 5.0, min(ry + rh - 5.0, my + sdy * leg_len))
+                hw = 1.15
+                quad = [
+                    (mx + spx * hw, my + spy * hw),
+                    (end_x + spx * hw, end_y + spy * hw),
+                    (end_x - spx * hw, end_y - spy * hw),
+                    (mx - spx * hw, my - spy * hw),
+                ]
+                pdf.set_fill_color(255, 255, 255)
+                pdf.set_line_width(0.34)
+                pdf.polygon(quad, style="DF")
+                # Baseplate bar + ground hatch
+                pdf.set_line_width(0.46)
+                pdf.line(end_x - spx * 3.2, end_y - spy * 3.2,
+                         end_x + spx * 3.2, end_y + spy * 3.2)
+                pdf.set_line_width(0.20)
+                for h_off in (-2.4, -0.8, 0.8, 2.4):
+                    hx_p = end_x + spx * h_off
+                    hy_p = end_y + spy * h_off
+                    pdf.line(hx_p, hy_p, hx_p + sdx * 1.4 - spx * 0.7, hy_p + sdy * 1.4 - spy * 0.7)
+                bubble_anchor = (0.5 * (mx + end_x), 0.5 * (my + end_y))
+                tag_lbl = f"TR-{idx_s}"
+
+            # Fillet weld mark right at the pipe attachment point (mx, my)
+            if not hide_weld_marks:
+                if hand_x_welds:
+                    draw_hand_x_weld_symbol(
+                        canvas, (mx, my), along=(ux, uy),
+                        seed_text=f"{seed_text}:wsup_hx:{idx_s}",
+                        sheet_seed=seed_text, ink=ink,
+                    )
+                else:
+                    pdf.set_fill_color(*ink)
+                    canvas.dot((mx, my), r=0.85)
+
+            _draw_support_item_bubble(
+                canvas, bubble_anchor, item_label, tag_lbl,
+                draw_region, all_welds, rng, ink=ink,
+            )
+            placed.append({
+                "comp_idx": spot["comp_idx"],
+                "comp": spot["comp"],
+                "pipeline": spot["pipeline"],
+                "x_mm": round(mx, 2),
+                "y_mm": round(my, 2),
+                "world_xyz": spot["world_xyz"],
+                "style": style,
+            })
+
+    return placed
+
+
+def draw_bolted_supports(
+    canvas: Any,
+    style: str,
+    proj: Any,
+    comps: list[tuple[Any, str]],
+    weld_dots: list[tuple[float, float]],
+    draw_region: tuple[float, float, float, float],
+    seed_text: str,
+    item_label: str,
+    *,
+    ink: tuple[int, int, int] = (0, 0, 0),
+) -> list[dict[str, Any]]:
+    """Place 1-3 non-welded supports (``bolt_shoe`` | ``ubolt`` | ``clamp`` | ``guide``)
+    on straight pipe segments with realistic symbol + item bubble + support tag.
+
+    Records each support as ``pipe_support`` in distractors and emits ZERO welds.
+    """
+    if style == "none" or style not in BOLTED_SUPPORT_STYLES:
+        return []
+
+    pdf = canvas.pdf
+    rng = _rng_for(f"{seed_text}:bolted_supports:{style}")
+    target_n = rng.randint(1, 3)
+    spots = _find_straight_pipe_support_spots(
+        proj, comps, weld_dots, draw_region, target_n=target_n, rng=rng
+    )
+    if not spots:
+        return []
+
+    rx, ry, rw, rh = draw_region
+    placed: list[dict[str, Any]] = []
+
+    with pdf.local_context():
+        pdf.set_draw_color(*ink)
+        pdf.set_fill_color(*ink)
+        pdf.set_text_color(*ink)
+
+        for idx_s, spot in enumerate(spots, start=1):
+            mx, my = spot["x_mm"], spot["y_mm"]
+            ux, uy = spot["along"]
+            px, py = spot["perp"]
+            is_riser = spot["is_riser"]
+
+            if style == "bolt_shoe":
+                # Twin clamp straps straddling pipe + bottom bolt-on shoe plate (no weld dot)
+                pdf.set_line_width(0.36)
+                for off in (-1.3, 1.3):
+                    cx, cy = mx + ux * off, my + uy * off
+                    pdf.line(cx - px * 1.9, cy - py * 1.9, cx + px * 1.9, cy + py * 1.9)
+                base_y = min(ry + rh - 5.0, my + 3.8)
+                if not is_riser:
+                    pdf.line(mx - 1.5, my + 1.2, mx - 1.5, base_y)
+                    pdf.line(mx + 1.5, my + 1.2, mx + 1.5, base_y)
+                    pdf.set_line_width(0.44)
+                    pdf.line(mx - 2.9, base_y, mx + 2.9, base_y)
+                    bubble_anchor = (mx, base_y)
+                else:
+                    bubble_anchor = (mx, my)
+                tag_lbl = rng.choice([f"S{11 + idx_s}", f"S{14 + idx_s}"])
+
+            elif style == "ubolt":
+                # U-bolt loop + perpendicular guide arrow + nut ticks
+                r_loop = 1.75
+                pdf.set_line_width(0.34)
+                pdf.ellipse(mx - r_loop, my - r_loop, 2.0 * r_loop, 2.0 * r_loop)
+                arr_sgn = 1.0 if (my < ry + rh * 0.5) else -1.0
+                adx, ady = px * arr_sgn, py * arr_sgn
+                a_start = (mx + adx * r_loop, my + ady * r_loop)
+                a_tip = (mx + adx * (r_loop + 4.4), my + ady * (r_loop + 4.4))
+                pdf.set_line_width(0.28)
+                pdf.line(a_start[0], a_start[1], a_tip[0], a_tip[1])
+                b_pt = (a_tip[0] - adx * 1.6, a_tip[1] - ady * 1.6)
+                pdf.set_fill_color(*ink)
+                pdf.polygon(
+                    [
+                        a_tip,
+                        (b_pt[0] + ux * 0.6, b_pt[1] + uy * 0.6),
+                        (b_pt[0] - ux * 0.6, b_pt[1] - uy * 0.6),
+                    ],
+                    style="F",
+                )
+                bubble_anchor = a_tip
+                tag_lbl = f"UB-{idx_s}"
+
+            elif style == "clamp":
+                # 2-bolt pipe clamp: twin parallel bars + outer bolt-ear ticks
+                pdf.set_line_width(0.42)
+                bar_half = 2.2
+                bar_off = 1.25
+                for off in (-bar_off, bar_off):
+                    cx, cy = mx + ux * off, my + uy * off
+                    pdf.line(cx - px * bar_half, cy - py * bar_half,
+                             cx + px * bar_half, cy + py * bar_half)
+                pdf.set_line_width(0.24)
+                for sgn in (-1.0, 1.0):
+                    ex_b = mx + px * (bar_half * 0.85 * sgn)
+                    ey_b = my + py * (bar_half * 0.85 * sgn)
+                    pdf.line(ex_b - ux * 1.9, ey_b - uy * 1.9,
+                             ex_b + ux * 1.9, ey_b + uy * 1.9)
+                bubble_anchor = (mx, my)
+                tag_lbl = rng.choice([f"S{14 + idx_s}", f"CL-{idx_s}"])
+
+            else:  # guide
+                # Sliding guide: opposing guide stops + PTFE slide bar
+                pdf.set_line_width(0.36)
+                for sgn in (-1.0, 1.0):
+                    gx = mx + px * (2.2 * sgn)
+                    gy = my + py * (2.2 * sgn)
+                    pdf.line(gx - ux * 1.6, gy - uy * 1.6, gx + ux * 1.6, gy + uy * 1.6)
+                    pdf.line(gx, gy, gx + px * (1.8 * sgn), gy + py * (1.8 * sgn))
+                pdf.set_line_width(0.24)
+                pdf.line(mx - ux * 2.4, my - uy * 2.4 + 2.8, mx + ux * 2.4, my + uy * 2.4 + 2.8)
+                bubble_anchor = (mx, my + 2.8)
+                tag_lbl = rng.choice(["TEFLSLIDE", "DUMMY", f"S{11 + idx_s}"])
+
+            _draw_support_item_bubble(
+                canvas, bubble_anchor, item_label, tag_lbl,
+                draw_region, weld_dots, rng, ink=ink,
+            )
+            if hasattr(canvas, "record_distractor"):
+                canvas.record_distractor("pipe_support", (mx, my), f"bolted_{style}")
+            placed.append({
+                "comp_idx": spot["comp_idx"],
+                "comp": spot["comp"],
+                "pipeline": spot["pipeline"],
+                "x_mm": round(mx, 2),
+                "y_mm": round(my, 2),
+                "style": style,
+            })
+
+    return placed
